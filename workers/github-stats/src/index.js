@@ -13,6 +13,7 @@
  *   /api/chart  → star-history 趋势图 SVG 代理
  *   /api/snake /api/snake-dark → GitHub 贡献贪吃蛇动画 SVG 代理
  *   /api/activity-graph.svg → 贡献活动折线/面积图（Chartist 风格，对齐 github-readme-activity-graph）
+ *   /api/district/{tree,geojson,search,point} → 五级行政区划（省市县乡村）数据源代理与清洗
  *
  * 部署（本目录执行）：
  *   npx wrangler login
@@ -609,6 +610,291 @@ async function handle51laStats(_request, _env, ctx) {
     }
 }
 
+// ── 五级行政区划（省 / 市 / 县 / 乡镇 / 村）──────────────────────────────
+// 上游：map.ruiduobao.com（开源 china-divisions-map）。源站无 CORS、矢量按需导出，
+// 因此统一由本 Worker 回源并清洗；HF Space 不得放代理（Force_command §11）。
+const DISTRICT_UPSTREAM = 'https://map.ruiduobao.com';
+const DISTRICT_TREE_TTL = 6 * 3600;
+const DISTRICT_GEOJSON_TTL = 24 * 3600;
+const DISTRICT_SEARCH_TTL = 3600;
+const DISTRICT_POINT_TTL = 6 * 3600;
+const DISTRICT_TREE_LEVELS = new Set(['provinces', 'cities', 'counties', 'towns', 'villages']);
+
+/** 生成唯一合成缓存 key：caches.default 不会按 query 区分请求 */
+function districtCacheKey(path) {
+    return new Request(`https://negiao-api.internal${path}`);
+}
+
+/** 统一响应信封：source / fetchedAt / cacheTtl 供消费方判断数据新鲜度 */
+function districtEnvelope(data, source, cacheTtl, extra = {}) {
+    return {
+        ok: true,
+        schemaVersion: 1,
+        source,
+        fetchedAt: toBeijingIso(),
+        cacheTtl,
+        ...extra,
+        data,
+    };
+}
+
+/** 上游不可用统一 502 且不写缓存 */
+function districtFailure(detail) {
+    return jsonResponse(
+        { ok: false, error: 'district upstream unavailable', detail: String(detail || '') },
+        502,
+        { 'Cache-Control': 'no-store', 'X-Cache-Status': 'ERROR' },
+    );
+}
+
+/** 只放行白名单参数，避免把任意 query 透传给上游 */
+function districtTreeParams(url) {
+    const allowed = ['year', 'province', 'city', 'county', 'town'];
+    const params = new URLSearchParams();
+    allowed.forEach((key) => {
+        const value = url.searchParams.get(key);
+        if (value && value.length <= 64 && !/[<>]/.test(value)) params.set(key, value);
+    });
+    if (!/^\d{4}$/.test(params.get('year') || '')) params.set('year', '2023');
+    return params;
+}
+
+/**
+ * 五级树：按 level 逐级返回规范化节点。
+ * @param url 请求 URL（level + 白名单参数）
+ * @param ctx Worker ctx
+ * @returns JSON 响应
+ */
+async function handleDistrictTree(url, ctx) {
+    const level = String(url.searchParams.get('level') || '');
+    if (!DISTRICT_TREE_LEVELS.has(level)) {
+        return jsonResponse(
+            { ok: false, error: 'invalid level', allowed: [...DISTRICT_TREE_LEVELS] },
+            400,
+            { 'Cache-Control': 'no-store' },
+        );
+    }
+    const params = districtTreeParams(url);
+    const path = `/api/district/tree?level=${level}&${params.toString()}`;
+    const key = districtCacheKey(path);
+    const hit = await cachedResponse(key, 'HIT');
+    if (hit) return hit;
+    try {
+        const res = await fetch(`${DISTRICT_UPSTREAM}/api/tree/${level}?${params}`, {
+            headers: { 'User-Agent': WORKER_UA, Accept: 'application/json' },
+        });
+        if (!res.ok) throw new Error(`upstream HTTP ${res.status}`);
+        const payload = await res.json();
+        if (payload?.status !== 'success' || !Array.isArray(payload.data)) {
+            throw new Error('unexpected tree payload');
+        }
+        const data = payload.data
+            .map((item) => ({
+                name: String(item?.name || ''),
+                code: String(item?.code || ''),
+                level,
+            }))
+            .filter((item) => item.code);
+        const response = jsonResponse(districtEnvelope(data, 'ruiduobao-tree', DISTRICT_TREE_TTL), 200, {
+            'Cache-Control': `public, max-age=${DISTRICT_TREE_TTL}`,
+        });
+        putCache(key, response, ctx);
+        return response;
+    } catch (error) {
+        return districtFailure(error?.message || error);
+    }
+}
+
+/**
+ * 矢量数据：触发上游按需导出 → 按 filepath 取文件 → 剥离 WKB 冗余字段。
+ * @param url 请求 URL（code 6/12 位 + year）
+ * @param ctx Worker ctx
+ * @returns JSON 响应，data 为标准 GeoJSON FeatureCollection
+ */
+async function handleDistrictGeoJson(url, ctx) {
+    const code = String(url.searchParams.get('code') || '').trim();
+    if (!/^\d{6}(\d{6})?$/.test(code)) {
+        return jsonResponse(
+            { ok: false, error: 'code must be 6 or 12 digits' },
+            400,
+            { 'Cache-Control': 'no-store' },
+        );
+    }
+    const year = /^\d{4}$/.test(url.searchParams.get('year') || '')
+        ? url.searchParams.get('year')
+        : '2023';
+    const path = `/api/district/geojson?code=${code}&year=${year}`;
+    const key = districtCacheKey(path);
+    const hit = await cachedResponse(key, 'HIT');
+    if (hit) return hit;
+    try {
+        // 村级可能是点也可能是 Polygon：源码 routes/vector.js 的 loadMode=polygon
+        // 优先查面表；不指定时默认 point。对 12 位 code 显式请求 polygon，
+        // 若上游无面数据仍会自动回退到点，两种 filepath 形态都能处理。
+        const triggerUrl = code.length === 12
+            ? `${DISTRICT_UPSTREAM}/getGsonDB?code=${code}&year=${year}&loadMode=polygon`
+            : `${DISTRICT_UPSTREAM}/getGsonDB?code=${code}&year=${year}`;
+        const trigger = await fetch(triggerUrl, {
+            headers: { 'User-Agent': WORKER_UA },
+        });
+        if (!trigger.ok) throw new Error(`export HTTP ${trigger.status}`);
+        const info = await trigger.json();
+        // 上游有两种 filepath（源码 app.js / routes/vector.js）：
+        //   1) /vectordata/<code>.gson            静态导出
+        //   2) /getGsonFile?code=<code>[_poly]    兼容路由（村级面实测为此形态）
+        // 只做白名单形态校验，不做路径拼接，避免 SSRF
+        const filepath = String(info?.filepath || '');
+        const isStaticPath = /^\/vectordata\/[A-Za-z0-9_\-%]{1,128}\.gson$/.test(filepath);
+        const isCompatPath = /^\/getGsonFile\?code=[A-Za-z0-9_\-%]{1,128}$/.test(filepath);
+        if (!isStaticPath && !isCompatPath) throw new Error(`invalid filepath: ${filepath}`);
+
+        // 上游首次可能尚未落盘：最多三次有限重试，不对 404 之外的错误重试
+        let raw = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            const res = await fetch(`${DISTRICT_UPSTREAM}${filepath}`, {
+                headers: { 'User-Agent': WORKER_UA },
+            });
+            if (res.ok) {
+                raw = await res.json();
+                break;
+            }
+            if (res.status !== 404) throw new Error(`gson HTTP ${res.status}`);
+            await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+        }
+        if (!raw || raw.type !== 'FeatureCollection' || !Array.isArray(raw.features)) {
+            throw new Error('invalid gson payload');
+        }
+        // 乡镇/县 feature 含 PostGIS WKB 十六进制 geom，与 geometry 完全重复，必须剥离
+        raw.features.forEach((feature) => {
+            if (feature?.properties && typeof feature.properties === 'object') {
+                delete feature.properties.geom;
+            }
+        });
+        // 同一行政区可能混含点与面（尤其村级），按实际要素统计类型集合，
+        // 不能只取第一个 feature 的类型误导消费方
+        const geometryTypes = [...new Set(
+            raw.features
+                .map((feature) => String(feature?.geometry?.type || ''))
+                .filter(Boolean),
+        )];
+        const extra = {
+            code,
+            year,
+            featureCount: raw.features.length,
+            geometryType: geometryTypes[0] || '',
+            geometryTypes,
+        };
+        const response = jsonResponse(
+            districtEnvelope(raw, 'ruiduobao-gson', DISTRICT_GEOJSON_TTL, extra),
+            200,
+            { 'Cache-Control': `public, max-age=${DISTRICT_GEOJSON_TTL}` },
+        );
+        putCache(key, response, ctx);
+        return response;
+    } catch (error) {
+        return districtFailure(error?.message || error);
+    }
+}
+
+/**
+ * 名称搜索：把上游 SSE 事件流汇聚为普通 JSON 数组。
+ * @param url 请求 URL（keyword）
+ * @param ctx Worker ctx
+ * @returns JSON 响应
+ */
+async function handleDistrictSearch(url, ctx) {
+    const keyword = String(url.searchParams.get('keyword') || '').trim();
+    if (!keyword || keyword.length > 50) {
+        return jsonResponse(
+            { ok: false, error: 'keyword required (<=50 chars)' },
+            400,
+            { 'Cache-Control': 'no-store' },
+        );
+    }
+    const path = `/api/district/search?keyword=${encodeURIComponent(keyword)}`;
+    const key = districtCacheKey(path);
+    const hit = await cachedResponse(key, 'HIT');
+    if (hit) return hit;
+    try {
+        const res = await fetch(`${DISTRICT_UPSTREAM}/search?keyword=${encodeURIComponent(keyword)}`, {
+            headers: { 'User-Agent': WORKER_UA, Accept: 'text/event-stream' },
+        });
+        if (!res.ok) throw new Error(`upstream HTTP ${res.status}`);
+        const text = await res.text();
+        const data = [];
+        for (const line of text.split(/\r?\n/)) {
+            if (!line.startsWith('data:')) continue;
+            try {
+                const event = JSON.parse(line.slice(5).trim());
+                if (event?.type !== 'result' || !event?.data) continue;
+                const item = event.data;
+                data.push({
+                    name: String(item.name || ''),
+                    code: String(item.code || ''),
+                    level: String(item.level || ''),
+                    provinceName: String(item.province_name || item.sheng || ''),
+                    cityName: String(item.city_name || item.shi || ''),
+                    countyName: String(item.county_name || item.xian || ''),
+                    townName: String(item.xiang || ''),
+                });
+            } catch {
+                // 非 JSON 的 SSE 事件行直接忽略
+            }
+            if (data.length >= 100) break;
+        }
+        const response = jsonResponse(districtEnvelope(data, 'ruiduobao-search', DISTRICT_SEARCH_TTL), 200, {
+            'Cache-Control': `public, max-age=${DISTRICT_SEARCH_TTL}`,
+        });
+        putCache(key, response, ctx);
+        return response;
+    } catch (error) {
+        return districtFailure(error?.message || error);
+    }
+}
+
+/**
+ * 坐标落区：返回所在行政区 code 与对应矢量 filepath。
+ * @param url 请求 URL（lng / lat / year）
+ * @param ctx Worker ctx
+ * @returns JSON 响应
+ */
+async function handleDistrictPoint(url, ctx) {
+    const lng = Number(url.searchParams.get('lng'));
+    const lat = Number(url.searchParams.get('lat'));
+    if (!Number.isFinite(lng) || !Number.isFinite(lat) || lng < -180 || lng > 180 || lat < -90 || lat > 90) {
+        return jsonResponse(
+            { ok: false, error: 'invalid lng/lat' },
+            400,
+            { 'Cache-Control': 'no-store' },
+        );
+    }
+    const year = /^\d{4}$/.test(url.searchParams.get('year') || '')
+        ? url.searchParams.get('year')
+        : '2023';
+    const path = `/api/district/point?lng=${lng}&lat=${lat}&year=${year}`;
+    const key = districtCacheKey(path);
+    const hit = await cachedResponse(key, 'HIT');
+    if (hit) return hit;
+    try {
+        const res = await fetch(
+            `${DISTRICT_UPSTREAM}/getGsonDB/point-query?lng=${lng}&lat=${lat}&year=${year}`,
+            { headers: { 'User-Agent': WORKER_UA, Accept: 'application/json' } },
+        );
+        if (!res.ok) throw new Error(`upstream HTTP ${res.status}`);
+        const payload = await res.json();
+        if (payload?.status !== 'success' || !payload?.data) throw new Error('unexpected point payload');
+        const response = jsonResponse(
+            districtEnvelope(payload.data, 'ruiduobao-point', DISTRICT_POINT_TTL),
+            200,
+            { 'Cache-Control': `public, max-age=${DISTRICT_POINT_TTL}` },
+        );
+        putCache(key, response, ctx);
+        return response;
+    } catch (error) {
+        return districtFailure(error?.message || error);
+    }
+}
+
 export default {
     async fetch(request, env, ctx) {
         if (request.method === 'OPTIONS') {
@@ -633,6 +919,18 @@ export default {
         if (request.method === 'GET' && (url.pathname === '/api/snake' || url.pathname === '/api/snake-dark')) {
             return handleSnake(url.pathname.slice(5), request, env, ctx); // 'snake' / 'snake-dark'
         }
+        if (request.method === 'GET' && url.pathname === '/api/district/tree') {
+            return handleDistrictTree(url, ctx);
+        }
+        if (request.method === 'GET' && url.pathname === '/api/district/geojson') {
+            return handleDistrictGeoJson(url, ctx);
+        }
+        if (request.method === 'GET' && url.pathname === '/api/district/search') {
+            return handleDistrictSearch(url, ctx);
+        }
+        if (request.method === 'GET' && url.pathname === '/api/district/point') {
+            return handleDistrictPoint(url, ctx);
+        }
         return jsonResponse(
             {
                 error: 'Not found',
@@ -643,6 +941,10 @@ export default {
                     'GET /api/chart',
                     'GET /api/snake',
                     'GET /api/snake-dark',
+                    'GET /api/district/tree?level=provinces&year=2023',
+                    'GET /api/district/geojson?code=510104022000',
+                    'GET /api/district/search?keyword=锦江区',
+                    'GET /api/district/point?lng=104.06&lat=30.67',
                 ],
             },
             404,

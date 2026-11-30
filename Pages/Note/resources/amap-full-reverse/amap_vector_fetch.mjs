@@ -7,7 +7,7 @@
 //   --bbox/--center 输入输出统一 WGS-84（瓦片按 GCJ-02 编号，内部自动换算）;
 //   --layers: all 或逗号指定 poi,road,region,building,transit（自动选数据变体，见下）;
 //   --zoom: 数据级别，仅 12/14 有数据（14 含全部五层，12 无 poi/building）;
-//   --key: 高德 key（必填，白名单含调用方域名）; --delay 默认 400ms 禁调小; --max-tiles 默认 200.
+//   --key: 高德 key（必填，白名单含调用方域名）; --delay 默认 400ms 禁调小.
 //   样式对照（可选）：同目录放 amap_style_class_map.json 即自动加载，每个要素额外输出
 //     style_kind/style_class/style_conf/style_color/style_zoom（mainKey 决定类别组），
 //     poi_class / poi_conf / poi_source（(mainKey|subKey) 联合查表；subKey 单独无意义）、region_class2（按官方填充色相分的 水面/绿地/地块底色/其他面）。
@@ -467,7 +467,7 @@ async function fetchTiles(tiles, z, variant, key, delay, overseaRef) {
 
 // ================= CLI =================
 function parseArgs() {
-	const a = process.argv.slice(2), o = { zoom: 14, key: KEY_DEFAULT, delay: 400, maxTiles: 200, layers: "all", outdir: "./out" };
+	const a = process.argv.slice(2), o = { zoom: 14, key: KEY_DEFAULT, delay: 400, layers: "all", outdir: "./out" };
 	for (let i = 0; i < a.length; i += 2) {
 		const k = a[i].replace(/^--/, "");
 		if (k === "selftest" || k === "bygeom") { o[k] = true; i--; continue; }
@@ -506,7 +506,6 @@ async function main() {
 	const y0 = Math.min(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[1])), y1 = Math.max(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[1]));
 	const tiles = [];
 	for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) tiles.push([x, y]);
-	if (tiles.length > Number(o.maxTiles)) { console.error(`瓦片数 ${tiles.length} 超 --max-tiles=${o.maxTiles}，请缩小范围或分片`); process.exit(1); }
 	console.log(`bbox(WGS84) ${o.bbox} z=${z} 瓦片 x:${x0}-${x1} y:${y0}-${y1} 共 ${tiles.length} 块, 变体 type=${[...variants].join(",")}`);
 	fs.mkdirSync(o.outdir, { recursive: true });
 	const overseaRef = { v: "0" };

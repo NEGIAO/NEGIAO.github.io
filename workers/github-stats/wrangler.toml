@@ -3,6 +3,7 @@
 # 部署：本目录执行 npx wrangler login && npx wrangler deploy
 # 路由：/api/stats（GitHub 仓库统计）| /api/51la（51.la 访客数据 JSON，含回源/封装时间）
 #       /api/chart（趋势图 SVG）| /api/snake(-dark)（贡献动画）| /api/activity-graph.svg
+#       /api/district/{tree,geojson,search,point}（五级行政区划代理，上游 map.ruiduobao.com）
 #
 # 2026-10-28 改名：webgis-github-stats → negiao-api
 #   改名会创建**新的** Worker 脚本，而 Custom Domain 绑在旧脚本上，

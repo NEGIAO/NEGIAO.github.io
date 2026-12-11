@@ -170,6 +170,7 @@ plugins/
 | `gee-coursework` | GEE 遥感分类与 Scikit-Learn 随机森林网格搜索调参实战 | `?note=gee-coursework` |
 | `arcgis-engine` | ArcGIS Engine (ArcObjects) 二次开发核心体系笔记 | `?note=arcgis-engine` |
 | `arcgis-engine-project` | ArcGIS Engine 桌面 GIS 系统开发实战（完整工程与源码解析） | `?note=arcgis-engine-project` |
+| `geotiff-ai-georeference-roundtrip` | GeoTIFF 的地理语义：从 TIFF 头文件解析到 AI 生图的坐标回注闭环 | `?note=geotiff-ai-georeference-roundtrip` |
 
 ### 5. 机器学习与数学基础 (`ml` & `math`)
 | 文件名 | 描述 | 访问链接 |

@@ -220,6 +220,17 @@
       "hasMath": false,
       "hasMermaid": false
     },
+    "geotiff-ai-georeference-roundtrip": {
+      "title": "GeoTIFF 的地理语义：从 TIFF 头文件解析到 AI 生图的坐标回注闭环",
+      "description": "逐字节拆解 GeoTIFF 的 IFD 标签体系（ModelPixelScale / ModelTiepoint / GeoKeyDirectory / PixelIsArea），论证 PNG/JPEG 因缺乏地理语义而无法进入 GIS；进而提出「剥离—AI处理—回注」范式：以地理范围为不变量重采样至 API 可处理尺寸，约束生成模型不得增删边框，最终按实际像素数反算分辨率写回六参数，实现零位移的坐标恢复。附可运行脚本 georef_restore.py 与案例数据包。",
+      "category": "tech",
+      "subcategory": "gis",
+      "tags": ["GeoTIFF", "TIFF头文件", "地理配准", "坐标回注", "多模态大模型", "GDAL"],
+      "updated": "2026-12",
+      "hasCode": true,
+      "hasMath": true,
+      "hasMermaid": true
+    },
     "negiao-toolbox": {
       "title": "NEGIAO ArcGIS Pro 自定义工具箱（.atbx 下载与使用指南）",
       "description": "集成日常科研与工程高频脚本的 ArcGIS Pro 工具箱（.atbx）：支持 NetCDF 单文件/文件夹批量转栅格、网络分析图层构建与批量最短路径、GCJ-02 ⇄ WGS-84 双向转换、折线平滑转曲线。",

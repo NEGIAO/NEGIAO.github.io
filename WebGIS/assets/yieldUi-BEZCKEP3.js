@@ -1,1 +1,0 @@
-import{J as t,q as e}from"./index-CO8mE0pg.js";function i(){return new Promise(t=>{"function"==typeof requestAnimationFrame?requestAnimationFrame(()=>{"function"==typeof requestAnimationFrame?requestAnimationFrame(()=>t()):setTimeout(t,16)}):setTimeout(t,16)})}async function n(n,a){t(n,{timeoutMs:0});try{return await i(),await i(),await a()}finally{e()}}export{n as t};

@@ -1,1 +1,0 @@
-import{D as t,E as e}from"./index-C3ju47us.js";function i(){return new Promise(t=>{"function"==typeof requestAnimationFrame?requestAnimationFrame(()=>{"function"==typeof requestAnimationFrame?requestAnimationFrame(()=>t()):setTimeout(t,16)}):setTimeout(t,16)})}async function n(n,a){t(n,{timeoutMs:0});try{return await i(),await i(),await a()}finally{e()}}export{n as t};

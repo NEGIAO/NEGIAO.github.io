@@ -2,9 +2,11 @@
 // 用法:
 //   node amap_vector_fetch.mjs --bbox 121.4730,31.2305,121.4760,31.2325 --zoom 14 --layers all --outdir ./out
 //   node amap_vector_fetch.mjs --center 121.4776,31.2335 --delta 0.004 --zoom 14 --layers poi,road --outdir ./out
+//   node amap_vector_fetch.mjs --bbox 121.4730,31.2305,121.4760,31.2325 --clip --zoom 14 --layers all --outdir ./out
 //   node amap_vector_fetch.mjs --selftest
 // 说明:
 //   --bbox/--center 输入输出统一 WGS-84（瓦片按 GCJ-02 编号，内部自动换算）;
+//   --clip: 可选；按输入 WGS-84 bbox 精确裁剪点/线/面（不传时仍输出整要素）;
 //   --layers: all 或逗号指定 poi,road,region,building,transit（自动选数据变体，见下）;
 //   --zoom: 数据级别，仅 12/14 有数据（14 含全部五层，12 无 poi/building）;
 //   --key: 高德 key（必填，白名单含调用方域名）; --delay 默认 400ms 禁调小.
@@ -267,6 +269,87 @@ function propsOf(f) {
 const toWgs = (pts) => pts.map(([lo, la]) => gcj02ToWgs84(lo, la));
 const closeRing = (ring) => { const r = ring.slice(); if (r.length && (r[0][0] !== r[r.length - 1][0] || r[0][1] !== r[r.length - 1][1])) r.push(r[0]); return r; };
 
+// ---- 可选 WGS-84 bbox 裁剪（bbox: [minX,minY,maxX,maxY]）----
+const insideBbox = ([x, y], [minX, minY, maxX, maxY]) => x >= minX && x <= maxX && y >= minY && y <= maxY;
+const samePoint = (a, b) => Math.abs(a[0] - b[0]) < 1e-12 && Math.abs(a[1] - b[1]) < 1e-12;
+function clipSegment(a, b, bbox) {
+	const [minX, minY, maxX, maxY] = bbox, dx = b[0] - a[0], dy = b[1] - a[1];
+	let t0 = 0, t1 = 1;
+	for (const [p, q] of [[-dx, a[0] - minX], [dx, maxX - a[0]], [-dy, a[1] - minY], [dy, maxY - a[1]]]) {
+		if (p === 0) { if (q < 0) return null; continue; }
+		const r = q / p;
+		if (p < 0) { if (r > t1) return null; t0 = Math.max(t0, r); }
+		else { if (r < t0) return null; t1 = Math.min(t1, r); }
+	}
+	return [[a[0] + t0 * dx, a[1] + t0 * dy], [a[0] + t1 * dx, a[1] + t1 * dy]];
+}
+function clipLine(line, bbox) {
+	const parts = [];
+	let current = [];
+	const flush = () => { if (current.length >= 2) parts.push(current); current = []; };
+	for (let i = 1; i < line.length; i++) {
+		const segment = clipSegment(line[i - 1], line[i], bbox);
+		if (!segment) { flush(); continue; }
+		const [start, end] = segment;
+		if (current.length && samePoint(current[current.length - 1], start)) {
+			if (!samePoint(current[current.length - 1], end)) current.push(end);
+		} else {
+			flush();
+			if (!samePoint(start, end)) current = [start, end];
+		}
+	}
+	flush();
+	return parts;
+}
+function clipRing(ring, bbox) {
+	let points = ring.length > 1 && samePoint(ring[0], ring[ring.length - 1]) ? ring.slice(0, -1) : ring.slice();
+	const [minX, minY, maxX, maxY] = bbox;
+	const edges = [
+		{ inside: ([x]) => x >= minX, intersect: (a, b) => [minX, a[1] + (b[1] - a[1]) * (minX - a[0]) / (b[0] - a[0])] },
+		{ inside: ([x]) => x <= maxX, intersect: (a, b) => [maxX, a[1] + (b[1] - a[1]) * (maxX - a[0]) / (b[0] - a[0])] },
+		{ inside: ([, y]) => y >= minY, intersect: (a, b) => [a[0] + (b[0] - a[0]) * (minY - a[1]) / (b[1] - a[1]), minY] },
+		{ inside: ([, y]) => y <= maxY, intersect: (a, b) => [a[0] + (b[0] - a[0]) * (maxY - a[1]) / (b[1] - a[1]), maxY] },
+	];
+	for (const edge of edges) {
+		if (!points.length) break;
+		const output = [];
+		let previous = points[points.length - 1], previousInside = edge.inside(previous);
+		for (const current of points) {
+			const currentInside = edge.inside(current);
+			if (currentInside !== previousInside) output.push(edge.intersect(previous, current));
+			if (currentInside) output.push(current);
+			previous = current;
+			previousInside = currentInside;
+		}
+		points = output;
+	}
+	if (points.length < 3) return null;
+	let area = 0;
+	for (let i = 0; i < points.length; i++) {
+		const a = points[i], b = points[(i + 1) % points.length];
+		area += a[0] * b[1] - b[0] * a[1];
+	}
+	return Math.abs(area) > 1e-14 ? closeRing(points) : null;
+}
+function clipFeatureToBbox(feature, bbox) {
+	const geometry = feature.geometry;
+	if (geometry.type === "Point") {
+		return insideBbox(geometry.coordinates, bbox) ? feature : null;
+	}
+	if (geometry.type === "LineString") {
+		const parts = clipLine(geometry.coordinates, bbox);
+		if (!parts.length) return null;
+		return { ...feature, geometry: parts.length === 1
+			? { type: "LineString", coordinates: parts[0] }
+			: { type: "MultiLineString", coordinates: parts } };
+	}
+	if (geometry.type === "Polygon") {
+		const exterior = clipRing(geometry.coordinates[0] || [], bbox);
+		return exterior ? { ...feature, geometry: { type: "Polygon", coordinates: [exterior] } } : null;
+	}
+	return feature;
+}
+
 // ---- region 子类（按 item 级 drawOrder + mainKey/subKey 实证归类；拓扑叠放: 大地块在下, 湖泊/绿地/建筑底板压上, draw>=80 顶层小面）----
 // 缺失语义：mainKey/subKey 缺失即未知（undefined），禁止当作具体类别；
 // isLine→line 与 draw>=80→top 不依赖 subKey；其余无 subKey 一律 other。
@@ -470,7 +553,7 @@ function parseArgs() {
 	const a = process.argv.slice(2), o = { zoom: 14, key: KEY_DEFAULT, delay: 400, layers: "all", outdir: "./out" };
 	for (let i = 0; i < a.length; i += 2) {
 		const k = a[i].replace(/^--/, "");
-		if (k === "selftest" || k === "bygeom") { o[k] = true; i--; continue; }
+		if (k === "selftest" || k === "bygeom" || k === "clip") { o[k] = true; i--; continue; }
 		o[k] = a[i + 1];
 	}
 	if (o.center && !o.bbox) {
@@ -501,6 +584,11 @@ async function main() {
 	if (want.some((w) => w !== "poi")) variants.add(1);
 	// bbox(WGS84) -> GCJ02 角点 -> 瓦片列表（等距纬度行 y）
 	const [wLng, wLat, eLng, eLat] = o.bbox.split(",").map(Number);
+	if (o.clip && (![wLng, wLat, eLng, eLat].every(Number.isFinite) || wLng >= eLng || wLat >= eLat)) {
+		console.error("--clip 要求有效 bbox：西经度,南纬度,东经度,北纬度，且西<东、南<北");
+		process.exit(1);
+	}
+	const clipBbox = o.clip ? [wLng, wLat, eLng, eLat] : null;
 	const cs = [[wLng, wLat], [wLng, eLat], [eLng, wLat], [eLng, eLat]].map(([lo, la]) => wgs84ToGcj02(lo, la));
 	const x0 = Math.min(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[0])), x1 = Math.max(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[0]));
 	const y0 = Math.min(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[1])), y1 = Math.max(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[1]));
@@ -511,7 +599,7 @@ async function main() {
 	const overseaRef = { v: "0" };
 	const gj = {};
 	for (const w of want) gj[w] = [];
-	const runInfo = { input: o.bbox, zoom: z, layers: want, variants: [...variants], tiles: [], failures: [] };
+	const runInfo = { input: o.bbox, zoom: z, layers: want, variants: [...variants], ...(o.clip ? { clip: true } : {}), tiles: [], failures: [] };
 	for (const v of variants) {
 		for (const t of await fetchTiles(tiles, z, v, o.key, Number(o.delay), overseaRef)) {
 			runInfo.tiles.push({ tag: t.tag, variant: v, bytes: t.buf.length });
@@ -519,14 +607,21 @@ async function main() {
 			let parsed;
 			try { parsed = parseTile(t.buf); } catch (e) { runInfo.failures.push({ tag: t.tag, variant: v, reason: String(e.message).slice(0, 100) }); continue; }
 			for (const w of want) {
-				try { gj[w].push(...layerFeatures(parsed, w)); } catch (e) { runInfo.failures.push({ tag: t.tag, variant: v, layer: w, reason: String(e.message).slice(0, 100) }); }
+				try {
+					const features = layerFeatures(parsed, w);
+					gj[w].push(...(clipBbox ? features.map((f) => clipFeatureToBbox(f, clipBbox)).filter(Boolean) : features));
+				} catch (e) { runInfo.failures.push({ tag: t.tag, variant: v, layer: w, reason: String(e.message).slice(0, 100) }); }
 			}
 			// 同 key 去重（跨瓦片接缝重复）
 			for (const w of want) {
 				const seen = new Set(), uniq = [];
 				for (const f of gj[w]) {
 					const g = f.geometry;
-					const k = g.type === "Point" ? `${g.coordinates}` : g.type === "LineString" ? g.coordinates.map((p) => p.map((v) => v.toFixed(7)).join(",")).join(";") : g.coordinates[0].map((p) => p.map((v) => v.toFixed(7)).join(",")).join(";");
+					const lineKey = (line) => line.map((p) => p.map((v) => v.toFixed(7)).join(",")).join(";");
+					const k = g.type === "Point" ? `${g.coordinates}`
+						: g.type === "LineString" ? lineKey(g.coordinates)
+							: g.type === "MultiLineString" ? g.coordinates.map(lineKey).join("|")
+								: g.coordinates[0].map((p) => p.map((v) => v.toFixed(7)).join(",")).join(";");
 					if (seen.has(k)) continue; seen.add(k); uniq.push(f);
 				}
 				gj[w] = uniq;
@@ -571,6 +666,19 @@ async function main() {
 function selftest() {
 	let pass = 0, fail = 0;
 	const ok = (cond, msg) => { if (cond) { pass++; } else { fail++; console.error("  FAIL:", msg); } };
+	// 0. 精确裁剪：边界点保留，跨界线/面仅输出 bbox 内几何。
+	{
+		const bbox = [0, 0, 10, 10];
+		const point = (coordinates) => ({ type: "Feature", properties: {}, geometry: { type: "Point", coordinates } });
+		ok(clipFeatureToBbox(point([0, 5]), bbox) !== null, "裁剪 bbox 边界点保留");
+		ok(clipFeatureToBbox(point([10.01, 5]), bbox) === null, "裁剪 bbox 外点剔除");
+		const line = clipFeatureToBbox({ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [[-5, 5], [5, 5], [15, 5]] } }, bbox);
+		ok(line && line.geometry.type === "LineString" && samePoint(line.geometry.coordinates[0], [0, 5]) && samePoint(line.geometry.coordinates[line.geometry.coordinates.length - 1], [10, 5]), "跨界线裁到 bbox 边缘");
+		const splitLine = clipFeatureToBbox({ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [[-5, 2], [5, 2], [15, 2], [15, 8], [5, 8], [-5, 8]] } }, bbox);
+		ok(splitLine && splitLine.geometry.type === "MultiLineString" && splitLine.geometry.coordinates.length === 2, "断开的跨界线保留为多段线");
+		const polygon = clipFeatureToBbox({ type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [[[-5, -5], [15, -5], [15, 15], [-5, 15], [-5, -5]]] } }, bbox);
+		ok(polygon && polygon.geometry.type === "Polygon" && polygon.geometry.coordinates[0].every((p) => insideBbox(p, bbox)), "跨界面裁到 bbox 内");
+	}
 	// 1. GCJ02<->WGS84 往返自洽（transformLat 公式对非精确互逆, 已知残留数米级误差, 容差 5m）
 	for (const [lng, lat] of [[121.4755, 31.2282], [116.3974, 39.9086], [113.2644, 23.1291]]) {
 		const w = gcj02ToWgs84(lng, lat), back = wgs84ToGcj02(w[0], w[1]);

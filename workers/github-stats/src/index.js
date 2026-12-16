@@ -14,6 +14,7 @@
  *   /api/snake /api/snake-dark → GitHub 贡献贪吃蛇动画 SVG 代理
  *   /api/activity-graph.svg → 贡献活动折线/面积图（Chartist 风格，对齐 github-readme-activity-graph）
  *   /api/district/{tree,geojson,search,point} → 五级行政区划（省市县乡村）数据源代理与清洗
+ *   /api/wayback/resolve → ESRI Wayback 瓦片 HEAD 探测（解析 301/302 后的最终 release，白名单防 SSRF）
  *
  * 部署（本目录执行）：
  *   npx wrangler login
@@ -895,6 +896,97 @@ async function handleDistrictPoint(url, ctx) {
     }
 }
 
+// ── ESRI Wayback 瓦片版本探测 ────────────────────────────────────────────
+// 浏览器直连 wayback-*.maptiles.arcgis.com 做 HEAD 会被 CORS 拦，且拿不到重定向后的最终
+// release；按 Force_command §11，第三方请求统一由本 Worker 封装。固定白名单主机与路径
+// 形态，绝不把用户输入当任意 URL 透传（SSRF）。
+const WAYBACK_TILE_HOSTS = new Set([
+    'wayback.maptiles.arcgis.com',
+    'wayback-a.maptiles.arcgis.com',
+    'wayback-b.maptiles.arcgis.com',
+]);
+const WAYBACK_TILE_PATH_RE =
+    /^\/arcgis\/rest\/services\/World_Imagery\/WMTS\/1\.0\.0\/default028mm\/MapServer\/tile\/(\d{1,6})\/(\d{1,2})\/(\d{1,8})\/(\d{1,8})$/;
+const WAYBACK_RESOLVE_TTL = 300;
+
+/** 仅接受本系统目录生成的 Wayback 瓦片 URL；返回规范化 URL 与请求 release。 */
+function parseWaybackTileUrl(raw) {
+    let url;
+    try {
+        url = new URL(String(raw || ''));
+    } catch {
+        return null;
+    }
+    if (url.protocol !== 'https:' || !WAYBACK_TILE_HOSTS.has(url.hostname.toLowerCase())) return null;
+    if (url.username || url.password || url.port) return null;
+    const match = WAYBACK_TILE_PATH_RE.exec(url.pathname);
+    if (!match) return null;
+    return { url: url.toString(), release: match[1] };
+}
+
+/**
+ * HEAD 探测瓦片最终跳转：ESRI 对未在快照中更新的瓦片会 301/302 到更早的 release，
+ * 跳转目标即该瓦片在本快照中的实际「上线版本」。上游 404 也按 200 JSON 返回，
+ * 由消费方展示「无可用瓦片信息」，避免把正常的缺瓦片误判成 Worker 故障。
+ */
+async function handleWaybackResolve(request, ctx) {
+    const url = new URL(request.url);
+    const parsed = parseWaybackTileUrl(url.searchParams.get('tile'));
+    if (!parsed) {
+        return jsonResponse(
+            { ok: false, error: 'invalid tile url' },
+            400,
+            { 'Cache-Control': 'no-store' },
+        );
+    }
+    // caches.default 的固定合成 key 不区分 query，必须把 tile 编进 key
+    const key = new Request(
+        `https://negiao-api.internal/api/wayback/resolve?tile=${encodeURIComponent(parsed.url)}`,
+    );
+    const hit = await cachedResponse(key, 'HIT');
+    if (hit) return hit;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+        const upstream = await fetch(parsed.url, {
+            method: 'HEAD',
+            redirect: 'follow',
+            headers: { 'User-Agent': WORKER_UA },
+            signal: controller.signal,
+        });
+        const finalUrl = upstream.url || parsed.url;
+        const finalMatch = WAYBACK_TILE_PATH_RE.exec(new URL(finalUrl).pathname);
+        const data = {
+            ok: upstream.ok,
+            schemaVersion: 1,
+            status: upstream.status,
+            requestedRelease: parsed.release,
+            finalUrl,
+            release: finalMatch ? finalMatch[1] : null,
+            fetchedAt: toBeijingIso(),
+            cacheTtl: WAYBACK_RESOLVE_TTL,
+            source: 'wayback.maptiles.arcgis.com',
+            worker: WORKER_NAME,
+        };
+        const res = jsonResponse(data, 200, {
+            'Cache-Control': `public, max-age=${WAYBACK_RESOLVE_TTL}`,
+            'CDN-Cache-Control': `max-age=${WAYBACK_RESOLVE_TTL}`,
+            'X-Cache-Status': 'MISS',
+        });
+        putCache(key, res, ctx);
+        return res;
+    } catch (error) {
+        return jsonResponse(
+            { ok: false, error: 'wayback probe failed', detail: String((error && error.message) || error) },
+            502,
+            { 'Cache-Control': 'no-store', 'X-Cache-Status': 'ERROR' },
+        );
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export default {
     async fetch(request, env, ctx) {
         if (request.method === 'OPTIONS') {
@@ -931,6 +1023,9 @@ export default {
         if (request.method === 'GET' && url.pathname === '/api/district/point') {
             return handleDistrictPoint(url, ctx);
         }
+        if (request.method === 'GET' && url.pathname === '/api/wayback/resolve') {
+            return handleWaybackResolve(request, ctx);
+        }
         return jsonResponse(
             {
                 error: 'Not found',
@@ -945,6 +1040,7 @@ export default {
                     'GET /api/district/geojson?code=510104022000',
                     'GET /api/district/search?keyword=锦江区',
                     'GET /api/district/point?lng=104.06&lat=30.67',
+                    'GET /api/wayback/resolve?tile=<wayback-tile-url>',
                 ],
             },
             404,

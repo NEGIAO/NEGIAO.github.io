@@ -1,1 +1,0 @@
-import{ya as a}from"./HomeView-BfqAYEXc.js";export{a as default};

@@ -1,1 +1,0 @@
-import{rn as e}from"./index-C6vzKucw.js";var r=e({name:"square",size:24,node:[["rect",{width:"18",height:"18",x:"3",y:"3",rx:"2",key:"afitv7"}]]});export{r as t};

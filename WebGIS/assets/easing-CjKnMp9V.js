@@ -1,1 +1,0 @@
-function n(n){return Math.pow(n,3)}function t(t){return 1-n(1-t)}function r(n){return 3*n*n-2*n*n*n}function u(n){return n}export{u as i,t as n,r,n as t};

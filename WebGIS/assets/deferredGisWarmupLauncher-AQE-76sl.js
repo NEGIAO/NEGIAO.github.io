@@ -1,2 +1,0 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./deferredGisAssets-DXMUeyhH.js","./OverviewMap-DiKw45WD.js","./OverviewMap-c_1sG1-7.css"])))=>i.map(i=>d[i]);
-import{Vr as e}from"./index-jK5-AQzF.js";async function r(){return(await e(()=>import("./deferredGisAssets-DXMUeyhH.js"),__vite__mapDeps([0,1,2]),import.meta.url)).warmDeferredGisAssets()}export{r as launchDeferredGisWarmup};

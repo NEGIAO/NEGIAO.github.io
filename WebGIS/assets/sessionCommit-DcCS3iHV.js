@@ -1,0 +1,1 @@
+import{$ as t,B as s,Q as a,R as e,Rt as n,ot as o}from"./index-QCT-HH_R.js";function r(s,n){a({token:s,user:n}),t(n),o();try{e().user=n??null}catch{}}function i(){s(),o();try{e().resetValidation(),n().resetGisInitComplete()}catch{}}export{i as n,r as t};

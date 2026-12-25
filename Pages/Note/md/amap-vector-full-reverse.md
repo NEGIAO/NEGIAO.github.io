@@ -43,18 +43,18 @@ node amap_vector_fetch.mjs --bbox 121.4700,31.2280,121.4730,31.2310 --zoom 14 --
 # 中心点+半径式快捷参数（--delta 默认 0.004）
 node amap_vector_fetch.mjs --center 121.4707,31.2287 --delta 0.006 --zoom 14 --layers poi,road --outdir ./out
 
-# 自检（坐标/编解码 22 项不变量，不过不发版）
+# 自检（坐标/编解码/全局整数域拓扑/多环裁剪 46 项不变量，不过不发版）
 node amap_vector_fetch.mjs --selftest
 ```
 
 参数：`--bbox`（WGS84）/`--center`+`--delta` 二选一；`--zoom` 仅 12/14（数据只存在于这两级）；
-`--layers` 逗号分隔子集或 all；`region` 会自动展开为 9 个子类文件
-（region_water/green/parcel/builtup/harbor/airport/top/other/line），也可单取如 `--layers region_water`；`--key` 自带高德 key；`--delay` 请求间隔（默认 400ms）；
+`--layers` 逗号分隔子集或 all；`region` 会自动展开为 8 个子类文件
+（`region_water/green/parcel/harbor/airport/top/other/line`，原 `region_builtup` 已并入 `region_green`），也可单取如 `--layers region_water`；`--clip` 可选（按输入 WGS-84 bbox 执行安全多环半平面 + 孔洞差集裁剪，消除凹多边形零宽桥自相交）；`--key` 自带高德 key；`--delay` 请求间隔（默认 400ms）；
 `--max-tiles` 防呆上限（默认 200）。bbox 角点会先 WGS84→GCJ02 再算瓦片号（瓦片编号在 GCJ02 空间）。
 
-输出：`{outdir}/` 下按层各一个 `<layer>.geojson`（WGS84，去重后）+ `run_info.json`
+输出：`{outdir}/` 下按层各一个 `<layer>.geojson`（标准 CRS84 / RFC 7946 绕向，经全局整数域拓扑清洗后输出）+ `merge_stats.json`（分层 in/dedup/lod_dedup/near_dedup/seam_union/fallback/sanitized/topo_review/topo_overlap/out）+ `run_info.json`
 （瓦片清单、变体、失败原因）。单个瓦片实测（type=1+type=2 各一块）：
-building 945 / poi 6197 / road 1878 / region 拆 9 类 / transit 51 要素。
+building 945 / poi 6197 / road 1878 / region 拆 8 类 / transit 51 要素（2026-12 启用接缝缝合后人民广场单瓦 building 947→914，region_water 13→8）。
 
 ### 1.1 按几何合并输出（QGIS 符号化专用可选项 `--bygeom`）
 
@@ -170,9 +170,13 @@ inner   = (ix+sw)·2^(33-res-z)，再 c2d(c)=c·180/2^31
 | building | 3 | 5623 | Polygon | 0/5623 | 全带高度，bz 是少数建筑才有 ID |
 | transit | 4 | 162 | 线52/点82/面28 | 大多数 | 地铁线、站点、场站 |
 
-跨瓦接缝：同 z14 扇区内 layer 自带 z15 子瓦片号（如 27440/27441、10698/10699），
-同一建筑跨子瓦片边界会出现相邻两半；最终程序按几何全坐标去重（同 key 去重），
-未做 Union（与腾讯/高德建筑篇一致的最小处理）。
+跨瓦接缝与拓扑管线（2026-12-25 升级）：处理顺序由「逐瓦转 WGS-84 后字符串去重」重构为
+**全量解码到全局 32 位精确整数网格 `(R, N)` → 整数域清洗/规范去重/跨子瓦接缝缝合/`region` 多 LOD 消重/重叠审计 → 统一转 WGS-84 + RFC 7946 绕向规范化 → 安全多环 `--clip`**：
+- `f.polygons` 同一要素内多环按面积降序 + 扫描线内点装配孔洞（不相连的面保持独立要素，修复孔洞被拆成重叠实心面）；
+- `building`：跨 `layer_tile` 且同 `(height_m, subKey)`、兼容 `bz`、反向接缝边精确匹配（误差 ≤2 整数单位）的被切半楼执行孔感知 `unionPolygons`（净面积守恒，标 `_seam_merged=1` / `_fused_from`），并做跨子瓦同高高 IoU（≥0.80）近重复建筑去重；
+- `region_*` / `transit`：同 `(region_class, mainKey, subKey)` 内跨 `minZoom`/`resolution` 多 LOD 重复面（`IoU ≥ 0.65` 或粗 LOD 被细 LOD 覆盖 ≥85%）去粗留细；同 `(mainKey, subKey, drawOrder)` 跨瓦接缝边（≤256 单位）执行缝合；
+- 重叠审计（含十字交叉边检测）：同高/同组严格重叠标 `_topo_review=1`，异高 3D 叠置（裙楼+塔楼）/跨组叠置标 `_topo_overlap=1`；
+- 人民广场 z14 实盘校验（`shapely 2.2.0` / GEOS）：`building` `947 → 914`（`seam_union=31` = 29 处双半 + 2 处三片角点，恰好闭合 33 处跨 z15 切缝，全部 `Polygon`，回退 0）；`region_water` `12 → 8`（`lod_dedup=4`，重叠对 `4 (6,714.5 m²) → 0`）；含 `--clip --bygeom` 在内全部图层 `invalid=0 / unclosed=0 / winding_err=0`、`CRS84` 合规。
 
 ## 4. 逐图层属性详解（数据字典）
 
@@ -365,12 +369,16 @@ WGS84→GCJ02→WGS84 往返非精确互逆（残留米级），自检容差 5m�
 ## 8. 自检与复现
 
 ```bash
-node amap_vector_fetch.mjs --selftest   # 22 项，全过才发版
+node amap_vector_fetch.mjs --selftest   # 46 项，全过才发版
 ```
 
 覆盖：GCJ02↔WGS84 往返（3 组，容差 5m）、境内必偏移、博物馆 WGS84 落点 <60m、
 `_tLat/_tLon` 金标准逐位比对（5 组输入）、gcj02ToWgs84 与金标准一致、
-pos→GCJ02 网格往返、packedZig/packedVarint 值流语义、瓦片号计算。
+pos→GCJ02 网格往返、packedZig/packedVarint 值流语义、瓦片号计算、
+全局整数 `(R, N)` 与原 `inner2lnglat` 逐位一致（res=12/18）及 z15 邻瓦接缝零误差对齐、
+`stitchAmapBuildings` 同高同 `subKey` 接缝缝合与异高防误合、
+`dedupAmapRegionLod` 多 LOD 去粗留细与跨 `mk|sk` 隔离、
+凹 U 型多环 `--clip` 输出合法 `MultiPolygon`、180° 折返毛刺清洗与捏合点 `unionPolygons`。
 
 最小复现（单瓦 z14，type=1+type=2 各一次请求）：
 
@@ -403,7 +411,7 @@ z16 空壳实测：`--zoom 16` 会被 CLI 拒绝；直接对接口请求 z16 瓦
 - POI 与建筑分属两个数据变体（type=2 / type=1），全量抓取要都请求；道路名称只在 type=2 有。
 - building 层无名称；建筑名要回 POI 层地标（mk=10007）或 `bz` 回查。
 - region 层无任何属性字典，只有 drawOrder 分层。
-- `uid` 仅瓦片内唯一，不能跨瓦当主键；跨瓦同楼会出现两半（本程序只去重不 Union）。
+- `uid` 仅瓦片内唯一，不能跨瓦当主键；跨 z15/z14 子瓦被切开的同一建筑现已通过全局整数 `(R, N)` 反向接缝边（误差 ≤2 单位）+ `(height_m, subKey, bz)` 约束自动缝合（`stitchAmapBuildings`），不再遗留切缝半楼。
 - 高速/国道编号在 shield 字段（本样本 shieldType 全 0，未见收费标实例）。
 - 后续方向：MVT 落地、前端多源选择器（腾讯/高德/天地图三源 schema 对齐）。
 

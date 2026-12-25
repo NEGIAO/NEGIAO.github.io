@@ -139,22 +139,46 @@ function tileSW(x, y, z, res) {
 	const [wx, wh] = wgsCoordGrid(z + res), n = 1 << z;
 	return [-wx / 2 + (x * wx) / n, wh / 2 - ((y + 1) * wh) / n];
 }
-function inner2lnglat(x, y, z, ix, iy, res) {
-	const sw = tileSW(x, y, z, res), shift = 33 - res - z;
-	const R = (ix + sw[0]) * 2 ** shift, N = (iy + sw[1]) * 2 ** shift;
-	return [c2d(sw[0] > 0 && R < 0 ? NDS - 1 : R), c2d(N)];
+function tileBoundsInt(tx, ty, tz, res) {
+	const sw = tileSW(tx, ty, tz, res);
+	const shift = 33 - res - tz;
+	const mul = 2 ** shift;
+	const maxIx = 1 << (res - 1);
+	const maxIy = 1 << (res - 2);
+	return {
+		sw0: sw[0], sw1: sw[1], shift, mul, maxIx, maxIy,
+		minR: sw[0] * mul, maxR: (sw[0] + maxIx) * mul,
+		minN: sw[1] * mul, maxN: (sw[1] + maxIy) * mul,
+	};
 }
-// 首点绝对 + 逐点 zigzag 差分累加（bundle buildingPath 同款）
-function path2coords(poly, tx, ty, tz, res) {
+function globalIntToGcj02([R, N], sw0 = 0) {
+	return [c2d(sw0 > 0 && R < 0 ? NDS - 1 : R), c2d(N)];
+}
+function globalIntToWgs84(pt, sw0 = 0) {
+	const g = globalIntToGcj02(pt, sw0);
+	return gcj02ToWgs84(g[0], g[1]);
+}
+function inner2lnglat(x, y, z, ix, iy, res) {
+	const b = tileBoundsInt(x, y, z, res);
+	return globalIntToGcj02([(ix + b.sw0) * b.mul, (iy + b.sw1) * b.mul], b.sw0);
+}
+// 首点绝对 + 逐点 zigzag 差分累加 -> 全局 32 位精确整数网格 (R, N)
+function path2GlobalInt(poly, tx, ty, tz, res) {
+	const b = tileBoundsInt(tx, ty, tz, res);
 	const pts = [];
 	let T = poly[0], S = poly[1];
 	for (let m = 0; m < poly.length / 2; m++) {
 		let I = poly[2 * m], P = poly[2 * m + 1];
 		if (m !== 0) { I += T; P += S; }
 		T = I; S = P;
-		pts.push(inner2lnglat(tx, ty, tz, I, P, res));
+		pts.push([(I + b.sw0) * b.mul, (P + b.sw1) * b.mul]);
 	}
-	return pts;
+	return { pts, sw0: b.sw0, bounds: b };
+}
+// 兼容旧函数：返回 GCJ-02 浮点数组
+function path2coords(poly, tx, ty, tz, res) {
+	const { pts, sw0 } = path2GlobalInt(poly, tx, ty, tz, res);
+	return pts.map((p) => globalIntToGcj02(p, sw0));
 }
 
 // ---- GCJ-02 <-> WGS-84（与 WebGIS-Dev crs/coordTransform.js 数值一致; 曾在此手抄出错, 勿改写法） ----
@@ -266,12 +290,540 @@ function propsOf(f) {
 	if (f.mainBuildingHeight !== undefined) p.height_m = f.mainBuildingHeight; // 语义别名
 	return p;
 }
-const toWgs = (pts) => pts.map(([lo, la]) => gcj02ToWgs84(lo, la));
-const closeRing = (ring) => { const r = ring.slice(); if (r.length && (r[0][0] !== r[r.length - 1][0] || r[0][1] !== r[r.length - 1][1])) r.push(r[0]); return r; };
+// ================= 全局精确整数格网几何与拓扑内核 (R, N) =================
+const GEOM_EPS = 1e-6;
+const AREA_EPS = 1;
+const CRS84 = { type: "name", properties: { name: "urn:ogc:def:crs:OGC:1.3:CRS84" } };
 
-// ---- 可选 WGS-84 bbox 裁剪（bbox: [minX,minY,maxX,maxY]）----
+const toWgs = (pts) => pts.map(([lo, la]) => gcj02ToWgs84(lo, la));
 const insideBbox = ([x, y], [minX, minY, maxX, maxY]) => x >= minX && x <= maxX && y >= minY && y <= maxY;
-const samePoint = (a, b) => Math.abs(a[0] - b[0]) < 1e-12 && Math.abs(a[1] - b[1]) < 1e-12;
+const samePoint = (a, b, eps = 1e-12) => Math.abs(a[0] - b[0]) <= eps && Math.abs(a[1] - b[1]) <= eps;
+
+function dedupeRing(ring, eps = GEOM_EPS) {
+	const out = [];
+	for (const p of ring) if (!out.length || !samePoint(out[out.length - 1], p, eps)) out.push([p[0], p[1]]);
+	return out;
+}
+function openRing(ring, eps = GEOM_EPS) {
+	const out = dedupeRing(ring, eps);
+	while (out.length > 1 && samePoint(out[0], out[out.length - 1], eps)) out.pop();
+	return out;
+}
+function closeRing(ring, eps = GEOM_EPS) {
+	const r = dedupeRing(ring, eps);
+	if (r.length && !samePoint(r[0], r[r.length - 1], eps)) r.push([r[0][0], r[0][1]]);
+	return r;
+}
+// 原点平移鞋带法有符号面积（防 32 位大整数坐标乘积精度丢失）
+function signedRingArea(pts) {
+	if (!pts || pts.length < 3) return 0;
+	const ox = pts[0][0], oy = pts[0][1];
+	let a = 0;
+	const n = pts.length;
+	for (let i = 0; i < n; i++) {
+		const p = pts[i], q = pts[(i + 1) % n];
+		a += (p[0] - ox) * (q[1] - oy) - (q[0] - ox) * (p[1] - oy);
+	}
+	return a / 2;
+}
+const ringArea = (pts) => Math.abs(signedRingArea(pts));
+function polyNetArea(polyRings) {
+	if (!polyRings || !polyRings.length) return 0;
+	let a = ringArea(polyRings[0]);
+	for (let i = 1; i < polyRings.length; i++) a -= ringArea(polyRings[i]);
+	return Math.max(0, a);
+}
+const polysNetArea = (polys) => polys.reduce((s, p) => s + polyNetArea(p), 0);
+const polyVertexCount = (polys) => polys.reduce((s, p) => s + p.reduce((rs, r) => rs + Math.max(0, r.length - 1), 0), 0);
+
+function ringBBox(pts) {
+	let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+	for (const p of pts) {
+		if (p[0] < x0) x0 = p[0]; if (p[1] < y0) y0 = p[1];
+		if (p[0] > x1) x1 = p[0]; if (p[1] > y1) y1 = p[1];
+	}
+	return [x0, y0, x1, y1];
+}
+function polysBBox(polys) {
+	let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+	for (const poly of polys) {
+		const b = ringBBox(poly[0]);
+		if (b[0] < x0) x0 = b[0]; if (b[1] < y0) y0 = b[1];
+		if (b[2] > x1) x1 = b[2]; if (b[3] > y1) y1 = b[3];
+	}
+	return [x0, y0, x1, y1];
+}
+const bboxHit = (a, b, tol = 0) => a[0] <= b[2] + tol && a[2] >= b[0] - tol && a[1] <= b[3] + tol && a[3] >= b[1] - tol;
+
+function distSeg(p, a, b) {
+	const dx = b[0] - a[0], dy = b[1] - a[1];
+	const L2 = dx * dx + dy * dy;
+	if (!L2) return Math.hypot(p[0] - a[0], p[1] - a[1]);
+	let t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2;
+	t = t < 0 ? 0 : t > 1 ? 1 : t;
+	return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
+}
+function sanitizeRing(ring, eps = GEOM_EPS, areaEps = AREA_EPS) {
+	if (!Array.isArray(ring) || ring.length < 3) return null;
+	let pts = openRing(ring, eps);
+	if (pts.length < 3) return null;
+	let changed = true, guard = 0;
+	while (changed && pts.length >= 3 && guard++ < pts.length * 4 + 8) {
+		changed = false;
+		const next = [], n = pts.length;
+		for (let i = 0; i < n; i++) {
+			const prev = pts[(i - 1 + n) % n], cur = pts[i], nxt = pts[(i + 1) % n];
+			const v1x = cur[0] - prev[0], v1y = cur[1] - prev[1];
+			const v2x = nxt[0] - cur[0], v2y = nxt[1] - cur[1];
+			const len1 = Math.hypot(v1x, v1y), len2 = Math.hypot(v2x, v2y);
+			if (len1 <= eps || len2 <= eps) { changed = true; continue; }
+			const cross = v1x * v2y - v1y * v2x;
+			const dot = v1x * v2x + v1y * v2y;
+			if (dot < 0 && Math.abs(cross) <= 1e-7 * len1 * len2) { changed = true; continue; }
+			next.push(cur);
+		}
+		pts = openRing(next, eps);
+	}
+	if (pts.length < 3 || ringArea(pts) <= areaEps) return null;
+	pts.push([pts[0][0], pts[0][1]]);
+	return pts.length >= 4 ? pts : null;
+}
+function canonicalRingKey(ring, eps = GEOM_EPS, q = 1) {
+	const s = sanitizeRing(ring, eps, 0);
+	if (!s) return "";
+	let pts = s.slice(0, -1);
+	if (signedRingArea(pts) < 0) pts = pts.slice().reverse();
+	let best = 0;
+	for (let i = 1; i < pts.length; i++) {
+		if (pts[i][0] < pts[best][0] || (pts[i][0] === pts[best][0] && pts[i][1] < pts[best][1])) best = i;
+	}
+	const parts = [];
+	for (let i = 0; i < pts.length; i++) {
+		const p = pts[(best + i) % pts.length];
+		parts.push(`${Math.round(p[0] * q)},${Math.round(p[1] * q)}`);
+	}
+	return parts.join(";");
+}
+const canonicalPolyKey = (polyRings, eps = GEOM_EPS, q = 1) => polyRings.map((r) => canonicalRingKey(r, eps, q)).filter(Boolean).sort().join("|");
+
+function segmentsProperlyCross(a, b, c, d, eps = GEOM_EPS) {
+	const rx = b[0] - a[0], ry = b[1] - a[1];
+	const sx = d[0] - c[0], sy = d[1] - c[1];
+	const lr = Math.hypot(rx, ry), ls = Math.hypot(sx, sy);
+	if (lr <= eps || ls <= eps) return false;
+	const d1 = (rx * (c[1] - a[1]) - ry * (c[0] - a[0])) / lr;
+	const d2 = (rx * (d[1] - a[1]) - ry * (d[0] - a[0])) / lr;
+	const d3 = (sx * (a[1] - c[1]) - sy * (a[0] - c[0])) / ls;
+	const d4 = (sx * (b[1] - c[1]) - sy * (b[0] - c[0])) / ls;
+	return ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+		&& ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps));
+}
+function isRingSimple(ring, eps = GEOM_EPS) {
+	const pts = openRing(ring, eps), n = pts.length;
+	if (n < 3) return false;
+	const seen = new Set();
+	const q = Math.max(eps, 1e-6);
+	for (let i = 0; i < n; i++) {
+		const k = `${Math.round(pts[i][0] / q)},${Math.round(pts[i][1] / q)}`;
+		if (seen.has(k)) return false;
+		seen.add(k);
+	}
+	const segs = new Array(n);
+	for (let i = 0; i < n; i++) {
+		const a = pts[i], b = pts[(i + 1) % n];
+		segs[i] = {
+			i, a, b,
+			x0: Math.min(a[0], b[0]), x1: Math.max(a[0], b[0]),
+			y0: Math.min(a[1], b[1]), y1: Math.max(a[1], b[1]),
+		};
+	}
+	segs.sort((u, v) => u.x0 - v.x0);
+	for (let u = 0; u < n; u++) {
+		const su = segs[u];
+		for (let v = u + 1; v < n; v++) {
+			const sv = segs[v];
+			if (sv.x0 > su.x1 + eps) break;
+			if (sv.y1 < su.y0 - eps || sv.y0 > su.y1 + eps) continue;
+			const diff = Math.abs(su.i - sv.i);
+			if (diff === 1 || diff === n - 1) continue;
+			if (segmentsProperlyCross(su.a, su.b, sv.a, sv.b, eps)) return false;
+			if (distSeg(su.a, sv.a, sv.b) <= eps || distSeg(su.b, sv.a, sv.b) <= eps) return false;
+			if (distSeg(sv.a, su.a, su.b) <= eps || distSeg(sv.b, su.a, su.b) <= eps) return false;
+		}
+	}
+	return true;
+}
+function pointInRing(pt, ring) {
+	let inside = false;
+	const n = ring.length;
+	for (let i = 0, j = n - 1; i < n; j = i++) {
+		const a = ring[i], b = ring[j];
+		if ((a[1] > pt[1]) !== (b[1] > pt[1]) && pt[0] < ((b[0] - a[0]) * (pt[1] - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
+	}
+	return inside;
+}
+function pointInRings(rings, pt) {
+	let inside = false;
+	for (const r of rings) {
+		const n = r.length;
+		for (let i = 0, j = n - 1; i < n; j = i++) {
+			const a = r[i], b = r[j];
+			if ((a[1] > pt[1]) !== (b[1] > pt[1]) && pt[0] < ((b[0] - a[0]) * (pt[1] - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
+		}
+	}
+	return inside;
+}
+function pointInPoly(polyRings, pt) {
+	if (!polyRings.length || !pointInRing(pt, polyRings[0])) return false;
+	for (let i = 1; i < polyRings.length; i++) if (pointInRing(pt, polyRings[i])) return false;
+	return true;
+}
+function insideUnionPolys(polys, pt) {
+	for (const p of polys) if (pointInPoly(p, pt)) return true;
+	return false;
+}
+function interiorPointOfRing(ring) {
+	const pts = openRing(ring, 0);
+	if (pts.length < 3) return pts[0] || [0, 0];
+	const ys = [...new Set(pts.map((p) => p[1]))].sort((a, b) => a - b);
+	let bestY = pts[0][1], bestGap = -1;
+	for (let i = 0; i + 1 < ys.length; i++) {
+		const gap = ys[i + 1] - ys[i];
+		if (gap > bestGap) { bestGap = gap; bestY = (ys[i] + ys[i + 1]) / 2; }
+	}
+	if (bestGap <= 0) return pts[0];
+	const xs = [], n = pts.length;
+	for (let i = 0; i < n; i++) {
+		const a = pts[i], b = pts[(i + 1) % n];
+		if ((a[1] > bestY) !== (b[1] > bestY)) xs.push(a[0] + ((b[0] - a[0]) * (bestY - a[1])) / (b[1] - a[1]));
+	}
+	if (xs.length >= 2) { xs.sort((a, b) => a - b); return [(xs[0] + xs[1]) / 2, bestY]; }
+	return pts[0];
+}
+function nestRingsToPolygons(rings, eps = GEOM_EPS, areaEps = AREA_EPS) {
+	const items = [];
+	for (const raw of rings || []) {
+		const s = sanitizeRing(raw, eps, areaEps);
+		if (s) items.push({ ring: s, area: ringArea(s), sample: interiorPointOfRing(s) });
+	}
+	if (!items.length) return [];
+	if (items.length === 1) return [[items[0].ring]];
+	items.sort((a, b) => b.area - a.area);
+	const parent = new Array(items.length).fill(-1);
+	for (let i = 1; i < items.length; i++) {
+		const pt = items[i].sample;
+		let best = -1, bestA = Infinity;
+		for (let j = 0; j < i; j++) {
+			if (items[j].area <= items[i].area) continue;
+			if (pointInRing(pt, items[j].ring) && items[j].area < bestA) { best = j; bestA = items[j].area; }
+		}
+		parent[i] = best;
+	}
+	const depth = new Array(items.length).fill(0);
+	for (let i = 0; i < items.length; i++) {
+		let d = 0, p = parent[i];
+		while (p >= 0) { d++; p = parent[p]; }
+		depth[i] = d;
+	}
+	const out = [], polyOf = new Array(items.length).fill(null);
+	for (let i = 0; i < items.length; i++) {
+		if (depth[i] % 2 === 0) {
+			const poly = [items[i].ring];
+			polyOf[i] = poly;
+			out.push(poly);
+		} else {
+			const p = parent[i];
+			if (p >= 0 && polyOf[p]) polyOf[p].push(items[i].ring);
+			else { const poly = [items[i].ring]; polyOf[i] = poly; out.push(poly); }
+		}
+	}
+	return out;
+}
+function normalizeWgsPolygons(wgsPolys) {
+	const out = [];
+	for (const poly of wgsPolys || []) {
+		if (!poly || !poly.length) continue;
+		const cleaned = [];
+		for (let ri = 0; ri < poly.length; ri++) {
+			const r = dedupeRing(poly[ri], 1e-12);
+			if (r.length < 3) continue;
+			if (!samePoint(r[0], r[r.length - 1], 1e-12)) r.push([r[0][0], r[0][1]]);
+			if (r.length < 4) continue;
+			const sa = signedRingArea(r);
+			if (Math.abs(sa) <= 1e-16) continue;
+			const wantPos = ri === 0;
+			if ((wantPos && sa < 0) || (!wantPos && sa > 0)) r.reverse();
+			cleaned.push(r);
+		}
+		if (cleaned.length) out.push(cleaned);
+	}
+	return out;
+}
+function splitRingCycles(ring, keyFn) {
+	const pts = openRing(ring, 0);
+	if (pts.length < 3) return [];
+	const cycles = [], stkPts = [], stkKeys = [], posMap = new Map();
+	for (let i = 0; i < pts.length; i++) {
+		const p = pts[i], k = keyFn(p);
+		if (posMap.has(k)) {
+			const idx = posMap.get(k);
+			const cyc = stkPts.slice(idx);
+			cyc.push(p);
+			if (cyc.length >= 4) cycles.push(cyc);
+			for (let j = idx + 1; j < stkKeys.length; j++) posMap.delete(stkKeys[j]);
+			stkPts.length = idx + 1;
+			stkKeys.length = idx + 1;
+		} else {
+			posMap.set(k, stkPts.length);
+			stkPts.push(p);
+			stkKeys.push(k);
+		}
+	}
+	if (stkPts.length >= 3) { const cyc = stkPts.slice(); cyc.push(stkPts[0]); cycles.push(cyc); }
+	return cycles;
+}
+function segSplitParams(a, b, c, d, eps = GEOM_EPS) {
+	const rx = b[0] - a[0], ry = b[1] - a[1];
+	const sx = d[0] - c[0], sy = d[1] - c[1];
+	const lr = Math.hypot(rx, ry), ls = Math.hypot(sx, sy);
+	const ra = [], rb = [];
+	if (lr <= eps || ls <= eps) return [ra, rb];
+	const qx = c[0] - a[0], qy = c[1] - a[1];
+	const den = rx * sy - ry * sx;
+	const push = (arr, v) => { if (v > 1e-9 && v < 1 - 1e-9) arr.push(v); };
+	if (Math.abs(den) > 1e-10 * lr * ls) {
+		const ta = (qx * sy - qy * sx) / den;
+		const tb = (qx * ry - qy * rx) / den;
+		if (ta >= -1e-9 && ta <= 1 + 1e-9 && tb >= -1e-9 && tb <= 1 + 1e-9) { push(ra, ta); push(rb, tb); }
+		return [ra, rb];
+	}
+	if (Math.abs(qx * ry - qy * rx) > eps * lr) return [ra, rb];
+	const rr = rx * rx + ry * ry, ss = sx * sx + sy * sy;
+	if (rr > eps * eps) {
+		push(ra, ((c[0] - a[0]) * rx + (c[1] - a[1]) * ry) / rr);
+		push(ra, ((d[0] - a[0]) * rx + (d[1] - a[1]) * ry) / rr);
+	}
+	if (ss > eps * eps) {
+		push(rb, ((a[0] - c[0]) * sx + (a[1] - c[1]) * sy) / ss);
+		push(rb, ((b[0] - c[0]) * sx + (b[1] - c[1]) * sy) / ss);
+	}
+	return [ra, rb];
+}
+function planarOp(polysA, polysB, mode, eps = GEOM_EPS, areaEps = AREA_EPS) {
+	let ox = Infinity, oy = Infinity, mx = -Infinity, my = -Infinity;
+	const touchBounds = (r) => {
+		for (const p of r) {
+			if (p[0] < ox) ox = p[0]; if (p[1] < oy) oy = p[1];
+			if (p[0] > mx) mx = p[0]; if (p[1] > my) my = p[1];
+		}
+	};
+	const cleanList = (polys) => {
+		const out = [];
+		for (const poly of polys || []) {
+			const cr = [];
+			for (const r of poly || []) {
+				const s = sanitizeRing(r, eps, mode === "self_evenodd" ? 0 : areaEps);
+				if (s) { touchBounds(s); cr.push(s); }
+			}
+			if (cr.length) out.push(cr);
+		}
+		return out;
+	};
+	const cA = cleanList(polysA);
+	const cB = mode === "subtract" || mode === "intersect" ? cleanList(polysB) : [];
+	if (!cA.length) return [];
+	if (mode === "intersect" && !cB.length) return [];
+	const span = Math.max(mx - ox, my - oy, 1);
+	const keyQ = Math.min(1e6, Math.max(1e2, Math.floor(1e12 / span)));
+	const shiftPoly = (poly) => poly.map((r) => openRing(r, eps).map((p) => [p[0] - ox, p[1] - oy]));
+	const lA = cA.map(shiftPoly), lB = cB.map(shiftPoly);
+	const source = [];
+	const pushPolySegs = (poly) => {
+		for (const r of poly) {
+			const n = r.length;
+			for (let i = 0; i < n; i++) {
+				const a = r[i], b = r[(i + 1) % n];
+				if (samePoint(a, b, eps)) continue;
+				source.push({
+					a, b, cuts: [0, 1],
+					x0: Math.min(a[0], b[0]), x1: Math.max(a[0], b[0]),
+					y0: Math.min(a[1], b[1]), y1: Math.max(a[1], b[1]),
+				});
+			}
+		}
+	};
+	for (const p of lA) pushPolySegs(p);
+	for (const p of lB) pushPolySegs(p);
+	if (!source.length) return [];
+	source.sort((u, v) => u.x0 - v.x0);
+	for (let l = 0; l < source.length; l++) {
+		const sl = source[l];
+		for (let r = l + 1; r < source.length; r++) {
+			const sr = source[r];
+			if (sr.x0 > sl.x1 + eps) break;
+			if (sr.y1 < sl.y0 - eps || sr.y0 > sl.y1 + eps) continue;
+			const [ca, cb] = segSplitParams(sl.a, sl.b, sr.a, sr.b, eps);
+			if (ca.length) sl.cuts.push(...ca);
+			if (cb.length) sr.cuts.push(...cb);
+		}
+	}
+	const canonPts = new Map();
+	const pKey = (p) => {
+		const k = `${Math.round(p[0] * keyQ)},${Math.round(p[1] * keyQ)}`;
+		if (!canonPts.has(k)) canonPts.set(k, p);
+		return k;
+	};
+	const insideFn = mode === "subtract"
+		? (pt) => insideUnionPolys(lA, pt) && !insideUnionPolys(lB, pt)
+		: mode === "intersect"
+			? (pt) => insideUnionPolys(lA, pt) && insideUnionPolys(lB, pt)
+			: mode === "self_evenodd"
+				? (pt) => pointInRings(lA[0], pt)
+				: (pt) => insideUnionPolys(lA, pt);
+	const seenUndir = new Set(), boundary = [];
+	for (const e of source) {
+		e.cuts.sort((a, b) => a - b);
+		const cuts = [e.cuts[0]];
+		for (let i = 1; i < e.cuts.length; i++) if (e.cuts[i] - cuts[cuts.length - 1] > 1e-9) cuts.push(e.cuts[i]);
+		for (let i = 0; i + 1 < cuts.length; i++) {
+			const t0 = cuts[i], t1 = cuts[i + 1];
+			const a = [e.a[0] + (e.b[0] - e.a[0]) * t0, e.a[1] + (e.b[1] - e.a[1]) * t0];
+			const b = [e.a[0] + (e.b[0] - e.a[0]) * t1, e.a[1] + (e.b[1] - e.a[1]) * t1];
+			const ak = pKey(a), bk = pKey(b);
+			if (ak === bk) continue;
+			const uk = ak < bk ? `${ak}|${bk}` : `${bk}|${ak}`;
+			if (seenUndir.has(uk)) continue;
+			seenUndir.add(uk);
+			const ca = canonPts.get(ak), cb = canonPts.get(bk);
+			const dx = cb[0] - ca[0], dy = cb[1] - ca[1];
+			const len = Math.hypot(dx, dy);
+			if (len <= eps) continue;
+			const mid = [(ca[0] + cb[0]) / 2, (ca[1] + cb[1]) / 2];
+			const d = Math.min(1e-3, Math.max(1e-8, len * 0.01));
+			const li = insideFn([mid[0] - (dy / len) * d, mid[1] + (dx / len) * d]);
+			const ri = insideFn([mid[0] + (dy / len) * d, mid[1] - (dx / len) * d]);
+			if (li === ri) continue;
+			boundary.push(li ? { a: ca, b: cb, ak, bk, used: false } : { a: cb, b: ca, ak: bk, bk: ak, used: false });
+		}
+	}
+	const uniq = new Map();
+	for (const e of boundary) {
+		const f = `${e.ak}>${e.bk}`, r = `${e.bk}>${e.ak}`;
+		if (uniq.has(r)) uniq.delete(r);
+		else if (!uniq.has(f)) uniq.set(f, e);
+	}
+	const edges = [...uniq.values()];
+	const outgoing = new Map();
+	for (const e of edges) {
+		if (!outgoing.has(e.ak)) outgoing.set(e.ak, []);
+		outgoing.get(e.ak).push(e);
+	}
+	const cwFromBack = (e, back) => {
+		const ang = Math.atan2(e.b[1] - e.a[1], e.b[0] - e.a[0]);
+		let d = ((back - ang) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
+		return d < 1e-12 ? Math.PI * 2 : d;
+	};
+	const traced = [];
+	for (const first of edges) {
+		if (first.used) continue;
+		first.used = true;
+		const ring = [first.a, first.b];
+		let prev = first.a, cur = first.b, curKey = first.bk;
+		const startKey = first.ak;
+		while (curKey !== startKey) {
+			const cand = (outgoing.get(curKey) || []).filter((e) => !e.used);
+			if (!cand.length) break;
+			if (cand.length > 1) {
+				const back = Math.atan2(cur[1] - prev[1], cur[0] - prev[0]) + Math.PI;
+				cand.sort((u, v) => cwFromBack(u, back) - cwFromBack(v, back));
+			}
+			const nx = cand[0];
+			nx.used = true;
+			prev = cur; cur = nx.b; curKey = nx.bk;
+			ring.push(cur);
+			if (ring.length > edges.length + 1) break;
+		}
+		if (curKey === startKey && ring.length >= 4) {
+			for (const cyc of splitRingCycles(ring, pKey)) {
+				const s = sanitizeRing(cyc.map((p) => [p[0] + ox, p[1] + oy]), eps, areaEps);
+				if (s) traced.push(s);
+			}
+		}
+	}
+	return nestRingsToPolygons(traced, eps, areaEps);
+}
+const unionPolygons = (inputPolys, eps = GEOM_EPS, areaEps = AREA_EPS) => planarOp(inputPolys, null, "union", eps, areaEps);
+const subtractPolygons = (polysA, polysB, eps = GEOM_EPS, areaEps = AREA_EPS) => planarOp(polysA, polysB, "subtract", eps, areaEps);
+const intersectPolygons = (polysA, polysB, eps = GEOM_EPS, areaEps = AREA_EPS) => planarOp(polysA, polysB, "intersect", eps, areaEps);
+function cleanRingToPolygons(ring, eps = GEOM_EPS, areaEps = AREA_EPS) {
+	const s = sanitizeRing(ring, eps, areaEps);
+	if (!s) return [];
+	if (isRingSimple(s, eps)) return [[s]];
+	return planarOp([[s]], null, "self_evenodd", eps, areaEps);
+}
+function strictlyInsidePoly(polyRings, pt, eps = 1e-6) {
+	if (!pointInRing(pt, polyRings[0])) return false;
+	for (let i = 1; i < polyRings.length; i++) if (pointInRing(pt, polyRings[i])) return false;
+	for (const r of polyRings) {
+		const n = r.length;
+		for (let i = 0; i < n; i++) if (distSeg(pt, r[i], r[(i + 1) % n]) < eps) return false;
+	}
+	return true;
+}
+function polygonsStrictlyOverlap(polyA, polyB, eps = 1e-6) {
+	if (!bboxHit(ringBBox(polyA[0]), ringBBox(polyB[0]), 0)) return false;
+	for (const r of polyA) {
+		const n = r.length;
+		for (let i = 0; i < n; i++) {
+			if (strictlyInsidePoly(polyB, r[i], eps)) return true;
+			const nxt = r[(i + 1) % n];
+			if (strictlyInsidePoly(polyB, [(r[i][0] + nxt[0]) / 2, (r[i][1] + nxt[1]) / 2], eps)) return true;
+		}
+	}
+	for (const r of polyB) {
+		const n = r.length;
+		for (let i = 0; i < n; i++) {
+			if (strictlyInsidePoly(polyA, r[i], eps)) return true;
+			const nxt = r[(i + 1) % n];
+			if (strictlyInsidePoly(polyA, [(r[i][0] + nxt[0]) / 2, (r[i][1] + nxt[1]) / 2], eps)) return true;
+		}
+	}
+	for (const ra of polyA) {
+		for (const rb of polyB) {
+			for (let i = 0; i < ra.length; i++) {
+				for (let j = 0; j < rb.length; j++) {
+					if (segmentsProperlyCross(ra[i], ra[(i + 1) % ra.length], rb[j], rb[(j + 1) % rb.length], eps)) return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+// 提取落在瓦片四条接缝边上的边缘线段（容差 tol 用于跨分辨率匹配）
+function extractSeamEdges(polys, b, tol = 0) {
+	const edges = [];
+	if (!b) return edges;
+	for (const poly of polys) {
+		const r = poly[0], n = r.length;
+		for (let i = 0; i < n; i++) {
+			const ga = r[i], gb = r[(i + 1) % n];
+			if (ga[0] === gb[0] && ga[1] === gb[1]) continue;
+			if (Math.abs(ga[0] - b.minR) <= tol && Math.abs(gb[0] - b.minR) <= tol && ga[1] !== gb[1]) {
+				edges.push({ axis: "x", val: ga[0], lo: Math.min(ga[1], gb[1]), hi: Math.max(ga[1], gb[1]), side: "W" });
+			} else if (Math.abs(ga[0] - b.maxR) <= tol && Math.abs(gb[0] - b.maxR) <= tol && ga[1] !== gb[1]) {
+				edges.push({ axis: "x", val: ga[0], lo: Math.min(ga[1], gb[1]), hi: Math.max(ga[1], gb[1]), side: "E" });
+			}
+			if (Math.abs(ga[1] - b.minN) <= tol && Math.abs(gb[1] - b.minN) <= tol && ga[0] !== gb[0]) {
+				edges.push({ axis: "y", val: ga[1], lo: Math.min(ga[0], gb[0]), hi: Math.max(ga[0], gb[0]), side: "S" });
+			} else if (Math.abs(ga[1] - b.maxN) <= tol && Math.abs(gb[1] - b.maxN) <= tol && ga[0] !== gb[0]) {
+				edges.push({ axis: "y", val: ga[1], lo: Math.min(ga[0], gb[0]), hi: Math.max(ga[0], gb[0]), side: "N" });
+			}
+		}
+	}
+	return edges;
+}
+
+// ---- 可选 WGS-84 bbox 安全多环裁剪（替代旧单环 Sutherland-Hodgman，消除凹面零宽桥自相交） ----
 function clipSegment(a, b, bbox) {
 	const [minX, minY, maxX, maxY] = bbox, dx = b[0] - a[0], dy = b[1] - a[1];
 	let t0 = 0, t1 = 1;
@@ -301,51 +853,110 @@ function clipLine(line, bbox) {
 	flush();
 	return parts;
 }
-function clipRing(ring, bbox) {
-	let points = ring.length > 1 && samePoint(ring[0], ring[ring.length - 1]) ? ring.slice(0, -1) : ring.slice();
-	const [minX, minY, maxX, maxY] = bbox;
-	const edges = [
-		{ inside: ([x]) => x >= minX, intersect: (a, b) => [minX, a[1] + (b[1] - a[1]) * (minX - a[0]) / (b[0] - a[0])] },
-		{ inside: ([x]) => x <= maxX, intersect: (a, b) => [maxX, a[1] + (b[1] - a[1]) * (maxX - a[0]) / (b[0] - a[0])] },
-		{ inside: ([, y]) => y >= minY, intersect: (a, b) => [a[0] + (b[0] - a[0]) * (minY - a[1]) / (b[1] - a[1]), minY] },
-		{ inside: ([, y]) => y <= maxY, intersect: (a, b) => [a[0] + (b[0] - a[0]) * (maxY - a[1]) / (b[1] - a[1]), maxY] },
-	];
-	for (const edge of edges) {
-		if (!points.length) break;
-		const output = [];
-		let previous = points[points.length - 1], previousInside = edge.inside(previous);
-		for (const current of points) {
-			const currentInside = edge.inside(current);
-			if (currentInside !== previousInside) output.push(edge.intersect(previous, current));
-			if (currentInside) output.push(current);
-			previous = current;
-			previousInside = currentInside;
+function clipRingHalfPlane(ring, axis, bound, keepGreater, eps = 1e-11, areaEps = 1e-15) {
+	const s = sanitizeRing(ring, eps, areaEps);
+	if (!s) return [];
+	const open = s.slice(0, -1), n = open.length;
+	const strictInside = keepGreater ? (p) => p[axis] > bound + eps : (p) => p[axis] < bound - eps;
+	const strictOutside = keepGreater ? (p) => p[axis] < bound - eps : (p) => p[axis] > bound + eps;
+	if (!open.some(strictInside)) return [];
+	if (!open.some(strictOutside)) return [s];
+	let start = -1;
+	for (let i = 0; i < n; i++) if (strictOutside(open[i])) { start = i; break; }
+	const subpaths = [], crossings = [];
+	const pushC = (pt, sp, end, slope) => { crossings.push({ point: pt, along: pt[1 - axis], slope, idx: crossings.length, sp, end }); return crossings.length - 1; };
+	let run = null, runEntry = -1;
+	for (let step = 0; step < n; step++) {
+		const a = open[(start + step) % n], b = open[(start + step + 1) % n];
+		const inA = strictInside(a), inB = strictInside(b);
+		if (inA && inB) { if (!run) { run = [a.slice()]; runEntry = -1; } run.push(b.slice()); continue; }
+		if (!inA && !inB) continue;
+		const den = b[axis] - a[axis];
+		if (Math.abs(den) <= eps) continue;
+		const t = Math.max(0, Math.min(1, (bound - a[axis]) / den));
+		const c = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+		c[axis] = bound;
+		if (inB) {
+			run = [c, b.slice()];
+			runEntry = pushC(c, subpaths.length, "entry", (b[1 - axis] - a[1 - axis]) / Math.abs(den));
+		} else {
+			if (!run) { run = [a.slice()]; runEntry = pushC(a.slice(), subpaths.length, "entry", 0); }
+			run.push(c);
+			const exitKey = pushC(c, subpaths.length, "exit", (a[1 - axis] - b[1 - axis]) / Math.abs(den));
+			subpaths.push({ points: run, entryKey: runEntry, exitKey });
+			run = null; runEntry = -1;
 		}
-		points = output;
 	}
-	if (points.length < 3) return null;
-	let area = 0;
-	for (let i = 0; i < points.length; i++) {
-		const a = points[i], b = points[(i + 1) % points.length];
-		area += a[0] * b[1] - b[0] * a[1];
+	if (run) subpaths.push({ points: run, entryKey: runEntry, exitKey: pushC(run[0], subpaths.length, "exit", 0) });
+	if (!subpaths.length) return [];
+	const order = crossings.map((_, i) => i).sort((i, j) => (crossings[i].along - crossings[j].along) || (crossings[i].slope - crossings[j].slope) || (crossings[i].idx - crossings[j].idx));
+	const partner = new Array(crossings.length).fill(-1);
+	for (let i = 0; i + 1 < order.length; i += 2) { partner[order[i]] = order[i + 1]; partner[order[i + 1]] = order[i]; }
+	const pKey = (p) => `${Math.round(p[0] * 1e9)},${Math.round(p[1] * 1e9)}`;
+	const rings = [], used = new Array(subpaths.length).fill(false);
+	for (let seed = 0; seed < subpaths.length; seed++) {
+		if (used[seed]) continue;
+		const startKey = subpaths[seed].entryKey, pts = [];
+		let cur = seed, fwd = true;
+		for (let guard = 0; guard <= subpaths.length + 2; guard++) {
+			used[cur] = true;
+			const seq = fwd ? subpaths[cur].points : subpaths[cur].points.slice().reverse();
+			for (let i = pts.length ? 1 : 0; i < seq.length; i++) pts.push(seq[i].slice());
+			const next = partner[fwd ? subpaths[cur].exitKey : subpaths[cur].entryKey];
+			if (next < 0) break;
+			pts.push(crossings[next].point.slice());
+			if (next === startKey) break;
+			cur = crossings[next].sp;
+			fwd = crossings[next].end === "entry";
+		}
+		const closed = closeRing(pts, eps);
+		if (closed.length >= 4) {
+			for (const cyc of splitRingCycles(closed, pKey)) {
+				const cl = sanitizeRing(cyc, eps, areaEps);
+				if (cl) rings.push(cl);
+			}
+		}
 	}
-	return Math.abs(area) > 1e-14 ? closeRing(points) : null;
+	return rings;
+}
+function clipRingToRectMulti(ring, [minX, minY, maxX, maxY], eps = 1e-11, areaEps = 1e-15) {
+	let rs = [closeRing(ring, eps)];
+	for (const [ax, bd, kg] of [[0, minX, true], [0, maxX, false], [1, minY, true], [1, maxY, false]]) {
+		rs = rs.flatMap((r) => clipRingHalfPlane(r, ax, bd, kg, eps, areaEps));
+		if (!rs.length) return [];
+	}
+	return rs.filter((r) => r.length >= 4);
+}
+function clipPolygonToRect(polyRings, bbox, eps = 1e-11, areaEps = 1e-15) {
+	if (!polyRings || !polyRings.length) return [];
+	const outer = clipRingToRectMulti(polyRings[0], bbox, eps, areaEps);
+	if (!outer.length) return [];
+	const oPolys = outer.flatMap((r) => cleanRingToPolygons(r, eps, areaEps));
+	if (polyRings.length === 1) return oPolys;
+	const holes = polyRings.slice(1).flatMap((h) => clipRingToRectMulti(h, bbox, eps, areaEps)).flatMap((r) => cleanRingToPolygons(r, eps, areaEps));
+	return holes.length ? subtractPolygons(oPolys, holes, eps, areaEps) : oPolys;
 }
 function clipFeatureToBbox(feature, bbox) {
 	const geometry = feature.geometry;
+	if (!geometry) return null;
 	if (geometry.type === "Point") {
 		return insideBbox(geometry.coordinates, bbox) ? feature : null;
 	}
-	if (geometry.type === "LineString") {
-		const parts = clipLine(geometry.coordinates, bbox);
+	if (geometry.type === "LineString" || geometry.type === "MultiLineString") {
+		const lines = geometry.type === "LineString" ? [geometry.coordinates] : geometry.coordinates;
+		const parts = lines.flatMap((l) => clipLine(l, bbox));
 		if (!parts.length) return null;
 		return { ...feature, geometry: parts.length === 1
 			? { type: "LineString", coordinates: parts[0] }
 			: { type: "MultiLineString", coordinates: parts } };
 	}
-	if (geometry.type === "Polygon") {
-		const exterior = clipRing(geometry.coordinates[0] || [], bbox);
-		return exterior ? { ...feature, geometry: { type: "Polygon", coordinates: [exterior] } } : null;
+	if (geometry.type === "Polygon" || geometry.type === "MultiPolygon") {
+		const polys = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
+		const clipped = normalizeWgsPolygons(polys.flatMap((p) => clipPolygonToRect(p, bbox)));
+		if (!clipped.length) return null;
+		return { ...feature, geometry: clipped.length === 1
+			? { type: "Polygon", coordinates: clipped[0] }
+			: { type: "MultiPolygon", coordinates: clipped } };
 	}
 	return feature;
 }
@@ -403,14 +1014,13 @@ function regionClassOf(mainKey, subKey, drawOrder, isLine, styleCls) {
 	return "other";
 }
 
-// 从单个 parsed tile 提取某类图层的 features。
-// layerName: poi/road/building/transit/region(全部子类)/region_<class>(单子类, class 见 REGION_CLASSES)
-export function layerFeatures(parsed, layerName) {
-	const feats = [];
+// 从单个 parsed tile 提取要素到全局精确整数格网 (R, N)（不做浮点投影/纠偏/裁剪）
+function extractTileFeaturesInt(parsed, layerName) {
+	const recs = [];
 	const wantClass = layerName.startsWith("region_") ? layerName.slice(7) : null;
+	const sm = styleMap();
 	for (const l of parsed.layers) {
 		if (wantClass ? l.name !== "region" : l.name !== layerName || !l.load) continue;
-		// region 有两组容器（polygons 面 + lines 线），其余层一组
 		const groupSets = l.type === 2
 			? [["polygons", l.load.polygons || []], ["lines", l.load.lines || []]]
 			: l.type === 4
@@ -418,15 +1028,11 @@ export function layerFeatures(parsed, layerName) {
 				: [[null, l.load.points || l.load.roadLines || l.load.buildings || l.load.polygons || l.load.lines || []]];
 		for (const [cont, gs] of groupSets) {
 			for (const g of gs || []) {
-				// resolution wire缺失时回退12（bundle `|| 12` 同款先例）但必须打标，不静默
 				const res = g.resolution ?? 12;
 				const resAssumed = g.resolution == null;
 				for (const { meta, feats: its } of itemsOf(g)) {
 					const isLine = l.type === 2 && cont === "lines";
-					// 键补全（wire 缺失时按默认组填，并记录来源）
 					const rk = resolveKeys(l.name, g.mainKey, g.subKey);
-					const sm = styleMap();
-					// region 面：先按补全后的 (mainKey|subKey) 取官方填充色（同键不同 zoom 段颜色不同）
 					let styleSeg = null;
 					if (sm && l.type === 2 && !isLine) {
 						const segs = sm.regionSub[`${rk.mk}|${rk.sk}`] || [];
@@ -442,12 +1048,14 @@ export function layerFeatures(parsed, layerName) {
 					for (const f of its) {
 						if (!f || typeof f !== "object") continue;
 						const rec = { layer: l.name, sub: l.type === 2 ? (isLine ? "line" : "poly") : cont, mainKey: rk.mk, subKey: rk.sk, resolution: res, tile: `${parsed.z}_${parsed.x}_${parsed.y}`, layer_tile: `${l.z}_${l.x}_${l.y}` };
+						if (meta.minZoom != null) rec.minZoom = meta.minZoom;
+						if (meta.maxZoom != null) rec.maxZoom = meta.maxZoom;
+						if (meta.drawOrder != null) rec.drawOrder = meta.drawOrder;
 						if (resAssumed) rec._resAssumed = true;
 						if (rk.mkSrc !== "wire" || rk.skSrc !== "wire") rec.keySrc = `${rk.mkSrc}/${rk.skSrc}`;
 						if (rk.mkSrc !== "wire") rec.mainKeyWire = g.mainKey ?? null;
 						if (rk.skSrc !== "wire") rec.subKeyWire = g.subKey ?? null;
 						if (regionClass) rec.region_class = regionClass;
-						// 样式派生字段（官方样式表对照；缺失映射时全部跳过）
 						if (sm) {
 							const mkInfo = rk.mk != null ? sm.mainKey[String(rk.mk)] : null;
 							if (mkInfo) {
@@ -457,11 +1065,8 @@ export function layerFeatures(parsed, layerName) {
 								if (mkInfo.color) rec.style_color = mkInfo.color;
 								if (mkInfo.zoom) rec.style_zoom = `${mkInfo.zoom[0]}-${mkInfo.zoom[1]}`;
 							}
-							// POI：subKey 必须与 mainKey 联合查——10001|2=红绿灯、12024|2=景点/景观，
-							// 同一 subKey 在不同组含义完全不同；旧版按 subKey 全局建表会把两类混成一条。
 							if (l.name === "poi") {
 								const pk = sm.poiKey && sm.poiKey[`${rk.mk}|${rk.sk}`];
-								// 兼容旧映射：poiSubKey 只保留 12024 组，故仅在 mk=12024 时回退
 								const pc = pk || (rk.mk === 12024 && sm.poiSubKey ? sm.poiSubKey[String(rk.sk)] : null);
 								if (pc) {
 									rec.poi_class = pc.class;
@@ -469,34 +1074,389 @@ export function layerFeatures(parsed, layerName) {
 									if (pc.source) rec.poi_source = pc.source;
 								}
 							}
-							// region：写入该要素的官方填充色与按色相细分的面类
 							if (styleSeg) {
 								rec.style_color = styleSeg.color;
 								rec.region_class2 = styleSeg.cls;
 							}
 						}
-					Object.assign(rec, propsOf(f)); // 要素级全部字段（含未知 fN）
+						Object.assign(rec, propsOf(f));
 						if ((l.type === 0 || (l.type === 4 && cont === "points")) && f.pos && f.pos.length >= 2) {
-							const p = path2coords(f.pos, l.x, l.y, l.z, res)[0];
-							feats.push({ type: "Feature", properties: rec, geometry: { type: "Point", coordinates: gcj02ToWgs84(p[0], p[1]) } });
+							const { pts, sw0 } = path2GlobalInt(f.pos, l.x, l.y, l.z, res);
+							if (pts.length) recs.push({ kind: "point", point: pts[0], sw0, properties: rec });
 						} else if (f.polygons) {
+							const rawRings = [];
+							let sw0 = 0, bounds = null, sanitized = false;
 							for (const gp of f.polygons) {
 								if (!gp.polygon || gp.polygon.length < 6) continue;
-								feats.push({ type: "Feature", properties: { ...rec, geom: "poly" }, geometry: { type: "Polygon", coordinates: [closeRing(toWgs(path2coords(gp.polygon, l.x, l.y, l.z, res)))] } });
+								const resInt = path2GlobalInt(gp.polygon, l.x, l.y, l.z, res);
+								sw0 = resInt.sw0;
+								bounds = resInt.bounds;
+								const cp = cleanRingToPolygons(resInt.pts);
+								if (cp.length !== 1 || cp[0].length !== 1 || cp[0][0].length !== closeRing(resInt.pts).length) sanitized = true;
+								for (const poly of cp) for (const rr of poly) rawRings.push(rr);
+							}
+							// 同一 PolygonFeature 内多环按包含关系装配孔洞；不相连的面保持为独立要素以支持逐面 LOD 去重和接缝缝合
+							for (const poly of nestRingsToPolygons(rawRings)) {
+								recs.push({
+									kind: "polygon", polys: [poly], sw0, bounds,
+									properties: { ...rec, geom: "poly" },
+									...(sanitized ? { _sanitized: 1 } : {}),
+								});
 							}
 						} else if (f.polygon) {
 							if (f.polygon.length < 6) continue;
-							feats.push({ type: "Feature", properties: { ...rec, geom: "poly" }, geometry: { type: "Polygon", coordinates: [closeRing(toWgs(path2coords(f.polygon, l.x, l.y, l.z, res)))] } });
+							const resInt = path2GlobalInt(f.polygon, l.x, l.y, l.z, res);
+							const cp = cleanRingToPolygons(resInt.pts);
+							const sanitized = cp.length !== 1 || cp[0].length !== 1 || cp[0][0].length !== closeRing(resInt.pts).length;
+							const polys = nestRingsToPolygons(cp.flatMap((p) => p));
+							if (polys.length) {
+								recs.push({
+									kind: "polygon", polys, sw0: resInt.sw0, bounds: resInt.bounds,
+									properties: { ...rec, geom: "poly" },
+									...(sanitized ? { _sanitized: 1 } : {}),
+								});
+							}
 						} else if (f.line) {
 							if (f.line.length < 4) continue;
-							feats.push({ type: "Feature", properties: { ...rec, geom: "line" }, geometry: { type: "LineString", coordinates: toWgs(path2coords(f.line, l.x, l.y, l.z, res)) } });
+							const resInt = path2GlobalInt(f.line, l.x, l.y, l.z, res);
+							if (resInt.pts.length >= 2) {
+								recs.push({ kind: "line", line: resInt.pts, sw0: resInt.sw0, properties: { ...rec, geom: "line" } });
+							}
 						}
 					}
 				}
 			}
 		}
 	}
-	return feats;
+	return recs;
+}
+
+function emitGeoJsonFeature(rec) {
+	if (rec.kind === "point") {
+		return { type: "Feature", properties: rec.properties, geometry: { type: "Point", coordinates: globalIntToWgs84(rec.point, rec.sw0) } };
+	}
+	if (rec.kind === "line") {
+		return { type: "Feature", properties: rec.properties, geometry: { type: "LineString", coordinates: rec.line.map((p) => globalIntToWgs84(p, rec.sw0)) } };
+	}
+	const wgsPolys = normalizeWgsPolygons(
+		rec.polys.map((poly) => poly.map((r) => r.map((p) => globalIntToWgs84(p, rec.sw0))))
+	);
+	if (!wgsPolys.length) return null;
+	return {
+		type: "Feature",
+		properties: rec.properties,
+		geometry: wgsPolys.length > 1
+			? { type: "MultiPolygon", coordinates: wgsPolys }
+			: { type: "Polygon", coordinates: wgsPolys[0] },
+	};
+}
+
+// 兼容导出：从单个 parsed tile 直接提取 WGS-84 GeoJSON features（已做整数域清洗与孔洞嵌套）
+export function layerFeatures(parsed, layerName) {
+	return extractTileFeaturesInt(parsed, layerName).map(emitGeoJsonFeature).filter(Boolean);
+}
+
+// ---- 全局整数域拓扑步骤：(R, N) 规范去重 / 建筑接缝缝合 / 近重复建筑去重 / region 多LOD去重与接缝缝合 / 重叠审计 ----
+function dedupIntFeatures(recs) {
+	const seen = new Set(), uniq = [];
+	let dedup = 0;
+	for (const rec of recs) {
+		const p = rec.properties;
+		let k;
+		if (rec.kind === "point") {
+			k = `P|${p.layer}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.rti ?? ""}|${p.name ?? ""}|${rec.point[0]},${rec.point[1]}`;
+		} else if (rec.kind === "line") {
+			const fwd = rec.line.map((pt) => `${pt[0]},${pt[1]}`).join(";");
+			const rev = rec.line.slice().reverse().map((pt) => `${pt[0]},${pt[1]}`).join(";");
+			k = `L|${p.layer}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.name ?? ""}|${fwd < rev ? fwd : rev}`;
+		} else {
+			const gk = rec.polys.map((poly) => canonicalPolyKey(poly, GEOM_EPS, 1)).filter(Boolean).sort().join("#");
+			k = `A|${p.layer}|${p.region_class ?? ""}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.height_m ?? ""}|${p.bz ?? ""}|${gk}`;
+		}
+		if (seen.has(k)) { dedup++; continue; }
+		seen.add(k);
+		uniq.push(rec);
+	}
+	return { features: uniq, dedup };
+}
+
+function stitchAmapBuildings(recs) {
+	const n = recs.length;
+	if (n <= 1) return { features: recs, seamUnion: 0, fallback: 0 };
+	const par = recs.map((_, i) => i);
+	const find = (a) => (par[a] === a ? a : (par[a] = find(par[a])));
+	const buckets = new Map();
+	const addBucket = (key, item) => {
+		if (!buckets.has(key)) buckets.set(key, []);
+		buckets.get(key).push(item);
+	};
+	for (let i = 0; i < n; i++) {
+		const r = recs[i];
+		const edges = r.seamEdges || extractSeamEdges(r.polys, r.bounds, 0);
+		for (const e of edges) {
+			const b = Math.round(e.val / 2);
+			addBucket(`${e.axis}:${b}`, { idx: i, e });
+		}
+	}
+	for (let i = 0; i < n; i++) {
+		const A = recs[i];
+		const pA = A.properties;
+		const edgesA = A.seamEdges || extractSeamEdges(A.polys, A.bounds, 0);
+		for (const ea of edgesA) {
+			const b0 = Math.round(ea.val / 2);
+			for (let db = -1; db <= 1; db++) {
+				const cands = buckets.get(`${ea.axis}:${b0 + db}`);
+				if (!cands) continue;
+				for (const { idx: j, e: eb } of cands) {
+					if (j <= i) continue;
+					const B = recs[j];
+					const pB = B.properties;
+					if (pA.layer_tile === pB.layer_tile) continue;
+					if ((pA.height_m ?? null) !== (pB.height_m ?? null)) continue;
+					if ((pA.subKey ?? null) !== (pB.subKey ?? null)) continue;
+					if (pA.bz && pB.bz && pA.bz !== pB.bz) continue;
+					if (ea.side === eb.side) continue;
+					if (Math.abs(ea.val - eb.val) <= 2 && Math.abs(ea.lo - eb.lo) <= 2 && Math.abs(ea.hi - eb.hi) <= 2) {
+						par[find(i)] = find(j);
+					}
+				}
+			}
+		}
+	}
+	const comps = new Map();
+	for (let i = 0; i < n; i++) {
+		const rt = find(i);
+		if (!comps.has(rt)) comps.set(rt, []);
+		comps.get(rt).push(i);
+	}
+	const out = [];
+	let seamUnion = 0, fallback = 0;
+	for (const [, idxs] of comps) {
+		if (idxs.length === 1) { out.push(recs[idxs[0]]); continue; }
+		const inPolys = idxs.flatMap((i) => recs[i].polys);
+		const sumNet = polysNetArea(inPolys);
+		let merged = null;
+		try {
+			const u = unionPolygons(inPolys, GEOM_EPS, AREA_EPS);
+			const outNet = polysNetArea(u);
+			if (u.length && outNet >= sumNet * 0.99 - 10 && outNet <= sumNet * 1.01 + 10) merged = u;
+		} catch { merged = null; }
+		if (!merged) {
+			fallback++;
+			for (const i of idxs) out.push(recs[i]);
+			continue;
+		}
+		seamUnion++;
+		const base = recs[idxs[0]];
+		const props = { ...base.properties, _seam_merged: 1, _fused_from: idxs.length };
+		for (const i of idxs) {
+			const p = recs[i].properties;
+			if (!props.bz && p.bz) props.bz = p.bz;
+			if (!props.name && p.name) props.name = p.name;
+			if (props.uid == null && p.uid != null) props.uid = p.uid;
+		}
+		out.push({ ...base, polys: merged, properties: props });
+	}
+	return { features: out, seamUnion, fallback };
+}
+
+function dedupNearAmapBuildings(recs) {
+	const n = recs.length;
+	if (n <= 1) return { features: recs, nearDedup: 0 };
+	const bbs = recs.map((r) => polysBBox(r.polys));
+	const areas = recs.map((r) => polysNetArea(r.polys));
+	const par = recs.map((_, i) => i);
+	const find = (a) => (par[a] === a ? a : (par[a] = find(par[a])));
+	for (let i = 0; i < n; i++) {
+		for (let j = i + 1; j < n; j++) {
+			const pA = recs[i].properties, pB = recs[j].properties;
+			if (pA.layer_tile === pB.layer_tile) continue;
+			if ((pA.height_m ?? null) !== (pB.height_m ?? null)) continue;
+			if (!bboxHit(bbs[i], bbs[j], 0)) continue;
+			const ox0 = Math.max(bbs[i][0], bbs[j][0]), ox1 = Math.min(bbs[i][2], bbs[j][2]);
+			const oy0 = Math.max(bbs[i][1], bbs[j][1]), oy1 = Math.min(bbs[i][3], bbs[j][3]);
+			const bbOv = Math.max(0, ox1 - ox0) * Math.max(0, oy1 - oy0);
+			if (bbOv <= 0) continue;
+			const uLow = areas[i] + areas[j] - bbOv;
+			if (uLow > 0 && bbOv / uLow < 0.80) continue;
+			const ia = polysNetArea(intersectPolygons(recs[i].polys, recs[j].polys, GEOM_EPS, AREA_EPS));
+			const ua = areas[i] + areas[j] - ia;
+			if (ua > 0 && ia / ua >= 0.80) par[find(i)] = find(j);
+		}
+	}
+	const comps = new Map();
+	for (let i = 0; i < n; i++) {
+		const rt = find(i);
+		if (!comps.has(rt)) comps.set(rt, []);
+		comps.get(rt).push(i);
+	}
+	const out = [];
+	let nearDedup = 0;
+	for (const [, idxs] of comps) {
+		if (idxs.length === 1) { out.push(recs[idxs[0]]); continue; }
+		idxs.sort((a, b) => (polyVertexCount(recs[b].polys) - polyVertexCount(recs[a].polys)) || (areas[b] - areas[a]));
+		out.push(recs[idxs[0]]);
+		nearDedup += idxs.length - 1;
+	}
+	return { features: out, nearDedup };
+}
+
+function dedupAmapRegionLod(recs) {
+	const groups = new Map();
+	for (let i = 0; i < recs.length; i++) {
+		const p = recs[i].properties;
+		const k = `${p.region_class ?? ""}|${p.mainKey ?? ""}|${p.subKey ?? ""}`;
+		if (!groups.has(k)) groups.set(k, []);
+		groups.get(k).push(i);
+	}
+	const dropped = new Set();
+	for (const [, idxs] of groups) {
+		if (idxs.length <= 1) continue;
+		const bbs = new Map(), areas = new Map(), verts = new Map();
+		for (const i of idxs) {
+			bbs.set(i, polysBBox(recs[i].polys));
+			areas.set(i, polysNetArea(recs[i].polys));
+			verts.set(i, polyVertexCount(recs[i].polys));
+		}
+		for (let a = 0; a < idxs.length; a++) {
+			const i = idxs[a];
+			if (dropped.has(i)) continue;
+			for (let b = a + 1; b < idxs.length; b++) {
+				const j = idxs[b];
+				if (dropped.has(j)) continue;
+				const pI = recs[i].properties, pJ = recs[j].properties;
+				const mzI = pI.minZoom ?? -1, mzJ = pJ.minZoom ?? -1;
+				const rsI = pI.resolution ?? 12, rsJ = pJ.resolution ?? 12;
+				if (mzI === mzJ && rsI === rsJ) continue;
+				const bbI = bbs.get(i), bbJ = bbs.get(j);
+				if (!bboxHit(bbI, bbJ, 0)) continue;
+				const aI = areas.get(i), aJ = areas.get(j);
+				if (aI <= 0 || aJ <= 0) continue;
+				const ox0 = Math.max(bbI[0], bbJ[0]), ox1 = Math.min(bbI[2], bbJ[2]);
+				const oy0 = Math.max(bbI[1], bbJ[1]), oy1 = Math.min(bbI[3], bbJ[3]);
+				const bbOv = Math.max(0, ox1 - ox0) * Math.max(0, oy1 - oy0);
+				if (bbOv <= 0) continue;
+				// 确定更细/更粗 LOD 副本
+				let finer = i, coarser = j;
+				if (mzJ > mzI || (mzJ === mzI && rsJ > rsI) || (mzJ === mzI && rsJ === rsI && verts.get(j) > verts.get(i))) {
+					finer = j; coarser = i;
+				}
+				const aCoarse = areas.get(coarser);
+				const uLow = aI + aJ - bbOv;
+				if (bbOv / aCoarse < 0.85 && (uLow <= 0 || bbOv / uLow < 0.65)) continue;
+				const ia = polysNetArea(intersectPolygons(recs[i].polys, recs[j].polys, GEOM_EPS, AREA_EPS));
+				const iou = ia / (aI + aJ - ia);
+				const coverCoarse = ia / aCoarse;
+				if (iou >= 0.65 || coverCoarse >= 0.85) {
+					dropped.add(coarser);
+					if (coarser === i) break;
+				}
+			}
+		}
+	}
+	return { features: recs.filter((_, i) => !dropped.has(i)), lodDedup: dropped.size };
+}
+
+function stitchAmapRegions(recs) {
+	const groups = new Map();
+	for (let i = 0; i < recs.length; i++) {
+		const p = recs[i].properties;
+		const k = `${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.drawOrder ?? ""}`;
+		if (!groups.has(k)) groups.set(k, []);
+		groups.get(k).push(recs[i]);
+	}
+	const out = [];
+	let seamUnion = 0, fallback = 0;
+	for (const [, g] of groups) {
+		const n = g.length;
+		if (n === 1) { out.push(g[0]); continue; }
+		const par = g.map((_, i) => i);
+		const find = (a) => (par[a] === a ? a : (par[a] = find(par[a])));
+		const buckets = new Map();
+		const edgesList = g.map((r) => r.seamEdges || extractSeamEdges(r.polys, r.bounds, 256));
+		for (let i = 0; i < n; i++) {
+			for (const e of edgesList[i]) {
+				const b = Math.round(e.val / 256);
+				const bk = `${e.axis}:${b}`;
+				if (!buckets.has(bk)) buckets.set(bk, []);
+				buckets.get(bk).push({ idx: i, e });
+			}
+		}
+		for (let i = 0; i < n; i++) {
+			for (const ea of edgesList[i]) {
+				const b0 = Math.round(ea.val / 256);
+				for (let db = -1; db <= 1; db++) {
+					const cands = buckets.get(`${ea.axis}:${b0 + db}`);
+					if (!cands) continue;
+					for (const { idx: j, e: eb } of cands) {
+						if (j <= i) continue;
+						if (g[i].properties.layer_tile === g[j].properties.layer_tile) continue;
+						if (ea.side === eb.side) continue;
+						const ov = Math.min(ea.hi, eb.hi) - Math.max(ea.lo, eb.lo);
+						if (Math.abs(ea.val - eb.val) <= 256 && ov > 0) par[find(i)] = find(j);
+					}
+				}
+			}
+		}
+		const comps = new Map();
+		for (let i = 0; i < n; i++) {
+			const rt = find(i);
+			if (!comps.has(rt)) comps.set(rt, []);
+			comps.get(rt).push(i);
+		}
+		for (const [, idxs] of comps) {
+			if (idxs.length === 1) { out.push(g[idxs[0]]); continue; }
+			const inPolys = idxs.flatMap((i) => g[i].polys);
+			const sumNet = polysNetArea(inPolys);
+			let merged = null;
+			try {
+				const u = unionPolygons(inPolys, GEOM_EPS, AREA_EPS);
+				const outNet = polysNetArea(u);
+				if (u.length && outNet >= sumNet * 0.99 - 100 && outNet <= sumNet * 1.01 + 100) merged = u;
+			} catch { merged = null; }
+			if (!merged) {
+				fallback++;
+				for (const i of idxs) out.push(g[i]);
+				continue;
+			}
+			seamUnion++;
+			const base = g[idxs[0]];
+			out.push({ ...base, polys: merged, properties: { ...base.properties, _seam_merged: 1, _fused_from: idxs.length } });
+		}
+	}
+	return { features: out, seamUnion, fallback };
+}
+
+function auditAmapPolygons(recs, isBuilding) {
+	const items = [];
+	recs.forEach((r, idx) => {
+		if (r.kind !== "polygon") return;
+		for (const poly of r.polys) items.push({ poly, bb: ringBBox(poly[0]), idx });
+	});
+	const rev = new Set(), ovl = new Set();
+	for (let i = 0; i < items.length; i++) {
+		for (let j = i + 1; j < items.length; j++) {
+			const A = items[i], B = items[j];
+			if (A.idx === B.idx) continue;
+			if (!bboxHit(A.bb, B.bb, 0)) continue;
+			if (!polygonsStrictlyOverlap(A.poly, B.poly, 1e-6)) continue;
+			const pA = recs[A.idx].properties, pB = recs[B.idx].properties;
+			let isReview;
+			if (isBuilding) {
+				const hA = pA.height_m ?? null, hB = pB.height_m ?? null;
+				isReview = hA === hB;
+			} else {
+				isReview = (pA.mainKey ?? null) === (pB.mainKey ?? null)
+					&& (pA.subKey ?? null) === (pB.subKey ?? null)
+					&& (pA.drawOrder ?? null) === (pB.drawOrder ?? null);
+			}
+			(isReview ? rev : ovl).add(A.idx);
+			(isReview ? rev : ovl).add(B.idx);
+		}
+	}
+	for (const idx of rev) recs[idx].properties._topo_review = 1;
+	for (const idx of ovl) if (!rev.has(idx)) recs[idx].properties._topo_overlap = 1;
+	return { review: rev.size, overlap: ovl.size };
 }
 
 // ================= 抓取链: web/init -> POST get_tile -> GET pbf =================
@@ -596,9 +1556,10 @@ async function main() {
 	for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) tiles.push([x, y]);
 	console.log(`bbox(WGS84) ${o.bbox} z=${z} 瓦片 x:${x0}-${x1} y:${y0}-${y1} 共 ${tiles.length} 块, 变体 type=${[...variants].join(",")}`);
 	fs.mkdirSync(o.outdir, { recursive: true });
+	// 阶段 1：全量抓取 + 解码到全局精确整数格网 (R, N)（不做浮点纠偏、不做裁剪）
 	const overseaRef = { v: "0" };
-	const gj = {};
-	for (const w of want) gj[w] = [];
+	const rawInt = {};
+	for (const w of want) rawInt[w] = [];
 	const runInfo = { input: o.bbox, zoom: z, layers: want, variants: [...variants], ...(o.clip ? { clip: true } : {}), tiles: [], failures: [] };
 	for (const v of variants) {
 		for (const t of await fetchTiles(tiles, z, v, o.key, Number(o.delay), overseaRef)) {
@@ -608,30 +1569,66 @@ async function main() {
 			try { parsed = parseTile(t.buf); } catch (e) { runInfo.failures.push({ tag: t.tag, variant: v, reason: String(e.message).slice(0, 100) }); continue; }
 			for (const w of want) {
 				try {
-					const features = layerFeatures(parsed, w);
-					gj[w].push(...(clipBbox ? features.map((f) => clipFeatureToBbox(f, clipBbox)).filter(Boolean) : features));
+					rawInt[w].push(...extractTileFeaturesInt(parsed, w));
 				} catch (e) { runInfo.failures.push({ tag: t.tag, variant: v, layer: w, reason: String(e.message).slice(0, 100) }); }
-			}
-			// 同 key 去重（跨瓦片接缝重复）
-			for (const w of want) {
-				const seen = new Set(), uniq = [];
-				for (const f of gj[w]) {
-					const g = f.geometry;
-					const lineKey = (line) => line.map((p) => p.map((v) => v.toFixed(7)).join(",")).join(";");
-					const k = g.type === "Point" ? `${g.coordinates}`
-						: g.type === "LineString" ? lineKey(g.coordinates)
-							: g.type === "MultiLineString" ? g.coordinates.map(lineKey).join("|")
-								: g.coordinates[0].map((p) => p.map((v) => v.toFixed(7)).join(",")).join(";");
-					if (seen.has(k)) continue; seen.add(k); uniq.push(f);
-				}
-				gj[w] = uniq;
 			}
 		}
 	}
+	// 阶段 2：全局整数域拓扑清洗/去重/接缝缝合/多LOD消重/审计 → 阶段 3：统一转 WGS-84 → 阶段 4：安全多环裁剪
+	const gj = {};
+	const mergeStats = { tiles: runInfo.tiles.length, layers: {} };
+	for (const w of want) {
+		const inRecs = rawInt[w];
+		const sanitized = inRecs.reduce((s, r) => s + (r._sanitized ? 1 : 0), 0);
+		const dRes = dedupIntFeatures(inRecs);
+		let cur = dRes.features;
+		let lodDedup = 0, nearDedup = 0, seamUnion = 0, fallback = 0, topoReview = 0, topoOverlap = 0;
+		const isBuilding = w === "building";
+		const isRegionLike = w.startsWith("region_") && w !== "region_line";
+		const hasPolys = cur.some((r) => r.kind === "polygon");
+		if (hasPolys && isBuilding) {
+			const stRes = stitchAmapBuildings(cur.filter((r) => r.kind === "polygon"));
+			seamUnion = stRes.seamUnion;
+			fallback = stRes.fallback;
+			const ndRes = dedupNearAmapBuildings(stRes.features);
+			nearDedup = ndRes.nearDedup;
+			cur = cur.filter((r) => r.kind !== "polygon").concat(ndRes.features);
+		} else if (hasPolys && (isRegionLike || w === "transit")) {
+			const polys = cur.filter((r) => r.kind === "polygon");
+			const lodRes = dedupAmapRegionLod(polys);
+			lodDedup = lodRes.lodDedup;
+			const stRes = stitchAmapRegions(lodRes.features);
+			seamUnion = stRes.seamUnion;
+			fallback = stRes.fallback;
+			cur = cur.filter((r) => r.kind !== "polygon").concat(stRes.features);
+		}
+		const finalPolys = cur.filter((r) => r.kind === "polygon");
+		if (finalPolys.length) {
+			const au = auditAmapPolygons(finalPolys, isBuilding);
+			topoReview = au.review;
+			topoOverlap = au.overlap;
+		}
+		let features = cur.map(emitGeoJsonFeature).filter(Boolean);
+		if (clipBbox) features = features.map((f) => clipFeatureToBbox(f, clipBbox)).filter(Boolean);
+		gj[w] = features;
+		mergeStats.layers[w] = {
+			in: inRecs.length,
+			dedup: dRes.dedup,
+			lod_dedup: lodDedup,
+			near_dedup: nearDedup,
+			seam_union: seamUnion,
+			fallback,
+			sanitized,
+			topo_review: topoReview,
+			topo_overlap: topoOverlap,
+			out: features.length,
+		};
+	}
 	for (const [w, arr] of Object.entries(gj)) {
 		if (o.bygeom || !arr.length) continue;
-		fs.writeFileSync(path.join(o.outdir, `${w}.geojson`), JSON.stringify({ type: "FeatureCollection", crs: "WGS84", features: arr }, null, 1));
-		console.log(`${w}: ${arr.length} 要素 -> ${path.join(o.outdir, w + ".geojson")}`);
+		const st = mergeStats.layers[w];
+		fs.writeFileSync(path.join(o.outdir, `${w}.geojson`), JSON.stringify({ type: "FeatureCollection", crs: CRS84, features: arr }, null, 1));
+		console.log(`${w}: ${arr.length} 要素 (in ${st.in} / 去重 ${st.dedup}${st.lod_dedup ? ` / LOD消重 ${st.lod_dedup}` : ""}${st.near_dedup ? ` / 近重复 ${st.near_dedup}` : ""}${st.seam_union ? ` / 接缝Union ${st.seam_union}` : ""}${st.fallback ? ` / 回退 ${st.fallback}` : ""}${st.topo_review ? ` / 同层重叠打标 ${st.topo_review}` : ""}${st.topo_overlap ? ` / 异层叠置 ${st.topo_overlap}` : ""}) -> ${path.join(o.outdir, w + ".geojson")}`);
 	}
 	// --bygeom: 按几何类型合并输出（点/线/面各一文件，属性全保留 + _layer 标明来源层），
 	// 供 QGIS/ArcGIS Pro 一次配好分类符号后跨地区复用（按 _layer、subKeyName、region_class、mainKey 分渠道/分类设样式）。
@@ -653,11 +1650,12 @@ async function main() {
 		const names = { Point: "point", LineString: "line", Polygon: "polygon" };
 		for (const [g, arr] of Object.entries(buckets)) {
 			if (!arr.length) continue;
-			fs.writeFileSync(path.join(o.outdir, `${names[g]}.geojson`), JSON.stringify({ type: "FeatureCollection", crs: "WGS84", features: arr }, null, 1));
+			fs.writeFileSync(path.join(o.outdir, `${names[g]}.geojson`), JSON.stringify({ type: "FeatureCollection", crs: CRS84, features: arr }, null, 1));
 			const layers = [...new Set(arr.map((f) => f.properties._layer))].join(",");
 			console.log(`${names[g]}.geojson: ${arr.length} 要素 [${layers}]`);
 		}
 	}
+	fs.writeFileSync(path.join(o.outdir, "merge_stats.json"), JSON.stringify(mergeStats, null, 1));
 	fs.writeFileSync(path.join(o.outdir, "run_info.json"), JSON.stringify(runInfo, null, 1));
 	console.log(`run_info.json: tiles=${runInfo.tiles.length} failures=${runInfo.failures.length}`);
 }
@@ -760,9 +1758,76 @@ function selftest() {
 		const r = decodeMsg(Buffer.from([0x12, 0x03, 0x61, 0x62, 0x63]), {});
 		ok(Array.isArray(r.f2) && r.f2[0] === "abc", `未知f2字符串兜底 (得 ${r.f2})`);
 	}
+	// 9. 全局精确整数网格 (R, N) 与原 inner2lnglat 逐位一致 & 相邻 z15 子瓦接缝零误差对齐
+	{
+		for (const res of [12, 18]) {
+			const b = tileBoundsInt(27440, 10698, 15, res);
+			const g = path2GlobalInt([b.maxIx, 100], 27440, 10698, 15, res);
+			const a = globalIntToGcj02(g.pts[0], g.sw0);
+			const ref = inner2lnglat(27440, 10698, 15, b.maxIx, 100, res);
+			ok(a[0] === ref[0] && a[1] === ref[1], `res=${res} (R,N)->GCJ02 逐位一致`);
+			const bRight = tileBoundsInt(27441, 10698, 15, res);
+			ok(b.maxR === bRight.minR, `res=${res} z15 邻瓦接缝整数对齐 (${b.maxR} === ${bRight.minR})`);
+		}
+	}
+	// 10. 建筑跨 z15 子瓦接缝缝合（同高同 subKey 合并，异高不误合）
+	{
+		const bL = tileBoundsInt(27440, 10698, 15, 18);
+		const bR = tileBoundsInt(27441, 10698, 15, 18);
+		const seamX = bL.maxR;
+		const mkH = (lt, h, sk, x0, x1, bounds) => ({
+			kind: "polygon", sw0: bounds.sw0, bounds,
+			polys: [[[[x0, bL.minN + 100], [x1, bL.minN + 100], [x1, bL.minN + 200], [x0, bL.minN + 200], [x0, bL.minN + 100]]]],
+			properties: { layer: "building", layer_tile: lt, height_m: h, subKey: sk, bz: null },
+		});
+		const st = stitchAmapBuildings([
+			mkH("15_27440_10698", 16, 9, seamX - 100, seamX, bL),
+			mkH("15_27441_10698", 16, 9, seamX, seamX + 100, bR),
+		]);
+		ok(st.features.length === 1 && st.seamUnion === 1 && st.features[0].properties._seam_merged === 1,
+			`同高同 subKey 接缝缝合 (n=${st.features.length}, union=${st.seamUnion})`);
+		const stDiff = stitchAmapBuildings([
+			mkH("15_27440_10698", 16, 9, seamX - 100, seamX, bL),
+			mkH("15_27441_10698", 24, 9, seamX, seamX + 100, bR),
+		]);
+		ok(stDiff.features.length === 2 && stDiff.seamUnion === 0, "异高相邻半楼不误合并");
+	}
+	// 11. region 多 LOD 去重（同 mk|sk 去粗留细，跨 mk|sk 不误删）
+	{
+		const sq = (x0, y0, s) => [[[[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s], [x0, y0]]]];
+		const rCoarse = { kind: "polygon", sw0: 0, polys: sq(0, 0, 1000), properties: { region_class: "water", mainKey: 30001, subKey: 2, minZoom: 15, resolution: 12 } };
+		const rFine = { kind: "polygon", sw0: 0, polys: sq(10, 10, 990), properties: { region_class: "water", mainKey: 30001, subKey: 2, minZoom: 16, resolution: 12 } };
+		const rOther = { kind: "polygon", sw0: 0, polys: sq(0, 0, 1000), properties: { region_class: "water", mainKey: 30002, subKey: 5, minZoom: 16, resolution: 12 } };
+		const ld = dedupAmapRegionLod([rCoarse, rFine, rOther]);
+		ok(ld.lodDedup === 1 && ld.features.length === 2 && ld.features.some((f) => f.properties.minZoom === 16 && f.properties.mainKey === 30001),
+			`region 多LOD去粗留细 (n=${ld.features.length}, dropped=${ld.lodDedup})`);
+	}
+	// 12. 凹 U 型多环裁剪 -> MultiPolygon 2 个合法环（无零宽桥自相交）
+	{
+		const uShape = {
+			type: "Feature", properties: {},
+			geometry: { type: "Polygon", coordinates: [[[0, 0], [10, 0], [10, 10], [8, 10], [8, 2], [2, 2], [2, 10], [0, 10], [0, 0]]] },
+		};
+		const cu = clipFeatureToBbox(uShape, [0, 5, 10, 10]);
+		ok(cu && cu.geometry.type === "MultiPolygon" && cu.geometry.coordinates.length === 2
+			&& cu.geometry.coordinates.every((p) => isRingSimple(p[0], 1e-11)),
+			`凹U型裁剪输出 MultiPolygon 2 个简单环 (got ${cu?.geometry?.type}, n=${cu?.geometry?.coordinates?.length})`);
+	}
+	// 13. 180°折返毛刺清洗 & 捏合点 Union
+	{
+		const sp = sanitizeRing([[0, 0], [100, 0], [100, 100], [0, 100], [0, 120], [0, 0]]);
+		ok(sp && isRingSimple(sp) && sp.length === 5, "180°折返毛刺清洗");
+		const uP = unionPolygons([
+			[[[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]]],
+			[[[100, 100], [200, 100], [200, 200], [100, 200], [100, 100]]],
+		]);
+		ok(uP.length === 2 && uP.every((p) => isRingSimple(p[0])), "捏合点 Union 拆成2个简单面");
+	}
 	console.log(`selftest: ${pass} 过 / ${fail} 不过`);
 	if (fail) process.exit(1);
 }
+
+export { tileBoundsInt, path2GlobalInt, globalIntToGcj02, globalIntToWgs84, stitchAmapBuildings, dedupAmapRegionLod, stitchAmapRegions };
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/").replace(/^.*\//, ""))) {
 	main().catch((e) => { console.error("ERR", e); process.exit(1); });

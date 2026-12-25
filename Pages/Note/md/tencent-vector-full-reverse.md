@@ -37,10 +37,12 @@ node tencent_vector_fetch.mjs --selftest
 - `--bbox`/`--center`：范围（WGS-84；内部转 GCJ-02 算瓦片，输出统一回 WGS-84）；
 - `--layers`：`all`（默认）或逗号指定图层组名（见§3，如 `area_building,poi_restrant,label_mainroad,arrow,raw_131589`）；
 - `--zoom`：级别（14~18 已验证，其它级别警告放行）；
-- `--outdir`：每组一个 `<组名>.geojson` ＋ `merge_stats.json` ＋ `run_info.json`；
+- `--clip`：可选；按输入 WGS-84 bbox 执行安全多环半平面 + 孔洞差集裁剪（默认关闭，保留越界整要素）；
+- `--outdir`：每组一个 `<组名>.geojson`（标准 CRS84 / RFC 7946 绕向）＋ `merge_stats.json` ＋ `run_info.json`；
 - `--delay`（默认 400ms 禁调小）、`--max-tiles`（默认 100，超限拒绝请缩小范围）；
 - 内置 `--selftest`（频段/解码链/跨瓦对齐/去重/闭合判定/注记/POI/多part/洞嵌套/
-  WGS84 单调/GCJ02 金标准/Union 引擎/面融合/重叠审计/2x2 分批覆盖合成用例，**91 项不过不发版**）。
+  WGS84 单调/GCJ02 金标准/Union 引擎/面融合/重叠审计/2x2 分批覆盖/毛刺与自触点清洗/
+  旋转绕向不变去重/近重复建筑去重/带洞面融合/捏合点与十字交叉合成用例，**99 项不过不发版**）。
 
 请求格式（每批最多 4 块，2x2 邻接；TMS y = 2^z-1-xyz_y）：
 
@@ -57,9 +59,9 @@ Referer: https://lbs.qq.com/getPoint/
 bbox/center → 瓦片列表（GCJ-02 编号，超 --max-tiles 直接拒绝）
 → 2x2 批量 fetch（间隔400ms，重试3次，失败记 run_info.failures 不伪造空瓦片）
 → txDecode 全量解析（频段分发，全局像素化）
-→ 通用拓扑（不裁剪 + 跨瓦整数像素精确去重 + 跨瓦近重复面 Union + 残余重叠审计，见§7）
-→ <组名>.geojson（WGS84干净矢量）
-   ＋ merge_stats.json（分层 in/dedup/out/union/fallback/fused_from_max/review/overlap）
+→ 通用拓扑（全局整数像素清洗/规范去重 + 建筑跨瓦近重复去重 + 孔感知跨瓦近重复面 Union + 残余重叠审计 + 可选 `--clip`，见§7）
+→ <组名>.geojson（WGS84干净矢量，RFC 7946 绕向）
+   ＋ merge_stats.json（分层 in/dedup/near_dedup/sanitized/out/union/fallback/fused_from_max/review/overlap）
    ＋ run_info.json
 ```
 
@@ -69,8 +71,8 @@ bbox/center → 瓦片列表（GCJ-02 编号，超 --max-tiles 直接拒绝）
 |---|---|
 | `_seam_merged=1` | 该要素由跨瓦近重复面 Union 融合而来（§7 规则 3） |
 | `_fused_from=N` | 融合前由 N 个面片合成（N≥2） |
-| `_topo_review=1` | 同 layer_id 残余严格重叠（真残留，值得复核） |
-| `_topo_overlap=1` | 异 layer_id 严格叠置（腾讯多分类/层级设计，非错误） |
+| `_topo_review=1` | 同 layer_id 残余严格重叠（真残留，值得复核；建筑层仅限同高/缺高） |
+| `_topo_overlap=1` | 异 layer_id 严格叠置（腾讯多分类/层级设计，非错误）；建筑 `196619` 异高裙楼+塔楼 3D 叠置亦标此项 |
 | `_tile` / `_tiles_n` | 首见瓦片 / 跨瓦出现次数 |
 
 建议采样矩阵（小范围、每种地貌/级别各取 1~4 瓦片即可，不要大范围扫）：
@@ -286,12 +288,21 @@ Union 引擎移植自 WebGIS-Dev `tdtBuildingTopology.unionRings`（零依赖：
 面积守恒校验也随之改口径：并集面积必须 **≥ 最大单面（没丢几何）且 ≤ 原面积和（重叠只减不增）**，
 不能要求 ≈ 原面积和（输入本身重叠，并集必然小于和）。
 
-验收（陆家嘴 z16 六瓦）：解析 1553 → 去重 127 → **面融合 23 处（回退 0）** → 26 组 1392 要素；
+验收（陆家嘴 z16 六瓦，历史基线）：解析 1553 → 去重 127 → **面融合 23 处（回退 0）** → 26 组 1392 要素；
 建筑 361→270，与旧建筑程序同框 270/270 几何楼高逐一一致；郑州 z18 十二瓦、北京 z15 四瓦、
 外滩 z17 十二瓦三地零失败、零回退、零未闭合环。
 **移植转录 bug 实录**：`_tLon` 第三项 `sin(lon/3)` 误抄 `sin(lat/3)`，
 陆家嘴整体偏移 46m——靠与旧程序 270/270 坐标比对一次抓捕，
 现 selftest 有 `_tLon/_tLat` 金标准 12 点逐值断言防回退。
+
+**2026-12-25 拓扑内核升级**（全流程严格在全局整数像素空间完成，最后才转 WGS-84）：
+- **单环清洗与自相交拆分**（`cleanRingToPolygons`）：剥除 180° 折返毛刺，对自触/8 字环走单环平面化拆分为合法简单多边形；
+- **规范化去重键**（`featureKey`）：面几何改用起点旋转与绕向无关的规范指纹，修复跨瓦同楼因绕向/起点差异漏去重；
+- **多 part 输出修复**（`emitFeature`）：改用面积降序 + 扫描线内点任意深度嵌套（`nestRingsToPolygons`），分离多 part 正确输出 `MultiPolygon`（修复旧版恒出 `Polygon` 导致 `Hole lies outside shell` 且漏闭合环），并统一执行 RFC 7946 绕向规范化（外 CCW / 洞 CW）；
+- **孔感知局部原点并集引擎**（`planarOp` / `unionPolygons`）：引入原点平移、动态高精度量化键、`cwFromBack` 捏合点转向 + 线性环拆分，移除 `fuseAreaGroup` 对带洞要素的跳过限制；
+- **跨瓦近重复建筑去重**（`dedupNearBuildings`）：仅限不同瓦片 + 同 `layer_id` + 同 `height_m` + 精确 `IoU ≥ 0.75` 时保留顶点数最多副本（不粘合相邻排房，不删异高裙楼+塔楼）；
+- **重叠审计升级**（`auditOverlap`）：补全边严格交叉检测（识别十字交叉重叠）；`area_building`（`196619`）异高叠置分流至 `_topo_overlap=1`，同高/缺高保留 `_topo_review=1`。
+- **实盘验证**（陆家嘴 z16 四瓦，`shapely 2.2.0` / GEOS）：`area_building` `invalid: Self-intersection 1 → 0`（自动清洗 1 处自触点退化面，`_topo_review 65 → 9`、`_topo_overlap=62`）；`area_building/park/grass/water` 全部 `invalid=0 / unclosed=0 / RFC 7946 绕向错误=0`、`fallback=0`。
 
 ## 7b. 转标准 MVT（最高目标的落地路径，接上节程序输出）
 
@@ -337,17 +348,13 @@ Union 引擎移植自 WebGIS-Dev `tdtBuildingTopology.unionRings`（零依赖：
 
 ## 8. 与天地图、高德全量的关系
 
-| 源 | 建筑识别 | 坐标 | 解码 | 跨瓦拓扑 |
+| 源 | 建筑识别 | 坐标 | 解码 | 跨瓦拓扑（2026-12-25 升级后） |
 |---|---|---|---|---|
-| 腾讯 | 频段 region∩196619 | GCJ-02 编号→WGS84 输出 | 自定义base64+rotate/xor→JSON | **不裁剪**；建筑整要素重复→精确去重；面层按瓦抽稀→近重复面 Union；线层只去重不 Union |
-| 高德 | layer.type=3 | GCJ-02 编号→WGS84 输出 | pbf+packedZig | 逐瓦裁剪，按 key 去重 |
-| 天地图 | CE+type2+14位elemid | CGCS2000≈WGS84 直出 | 私有protobuf+三编码+XOR | 逐瓦裁剪+接缝 Union |
+| 腾讯 | 频段 region∩196619 | GCJ-02 编号→WGS84 输出 | 自定义base64+rotate/xor→JSON | **不裁剪**；全局整数像素清洗/规范去重 + 建筑同高高 IoU 近重复去重 + 面层孔感知 `unionPolygons`；可选 `--clip` |
+| 高德 | layer.type=3 | GCJ-02 编号→WGS84 输出 | pbf+packedZig | 全局 32 位 `(R, N)` 整数域清洗/规范去重 + 跨 z15/z14 接缝边缝合 + `region` 多 LOD 消重 + 安全多环 `--clip` |
+| 天地图 | CE+type2+elemid | CGCS2000≈WGS84 直出 | 私有protobuf+三编码+XOR | 严格内 SoS 多环裁剪 + 孔感知高精度 `unionPolygons`（CE/AP 按 id、CK/BM 按 S8）+ RFC 7946 绕向 |
 
-三家拓扑的**本质差别**在于服务端是否裁剪：
-腾讯不裁剪（整要素跨瓦重复）却**按瓦抽稀**，所以"同一要素在相邻瓦几何不同"；
-天地图逐瓦裁剪，接缝处是**两个半片**必须 Union；
-高德逐瓦裁剪但按 key 去重。三者都最终收敛到"干净矢量"，但路径完全不同——
-照抄任何一家的拓扑代码到另一家都会出错（腾讯抄天地图会漏合、天地图抄腾讯会误合）。
+三家拓扑的**本质差别**在于服务端是否裁剪，但共同原则一致：**所有清洗、去重、缝合、嵌套与审计都在各自的全局精确整数网格内完成，最后才转 WGS-84 与裁剪**。
 
 三源全量都通之后，才能做"同一 bbox 三源对照"（位置偏差≤17m 基线已有），
 再做统一 MVT + 统一样式，才是地理数据自由化。三篇总纲互为引用：
@@ -361,11 +368,11 @@ Union 引擎移植自 WebGIS-Dev `tdtBuildingTopology.unionRings`（零依赖：
 
 | 文件 | 说明 |
 |---|---|
-| `resources/tencent-full-reverse/tencent_vector_fetch.mjs` | **最终程序**（单文件独立：取数＋txDecode全量解析＋频段schema＋通用拓扑（含跨瓦面 Union）＋CLI＋selftest **91 项**；建筑提取已并入，同框 270/270 一致） |
+| `resources/tencent-full-reverse/tencent_vector_fetch.mjs` | **最终程序**（单文件独立：取数＋txDecode全量解析＋频段schema＋全局整数域拓扑（清洗/规范去重/近重复建筑去重/孔感知面 Union/可选安全 `--clip`）＋CLI＋selftest **99 项**；建筑提取已并入，同框 270/270 一致） |
 | `resources/tencent-full-reverse/sample_lujiazui_z16/` | 最终程序实测输出（陆家嘴 z16 六瓦：26 组 `<组名>.geojson`＋`merge_stats.json`＋`run_info.json`） |
 
 ```bash
-# 自检（频段/解码链/跨瓦对齐/去重/闭合/注记/POI/多part/洞嵌套/金标准/Union/融合/审计，91项不过不发版）
+# 自检（频段/解码链/跨瓦对齐/去重/闭合/注记/POI/多part/洞嵌套/金标准/Union/融合/审计/清洗/近重复建筑，99项不过不发版）
 node tencent_vector_fetch.mjs --selftest
 
 # 最小复现（陆家嘴 z16，2 次请求 6 瓦）

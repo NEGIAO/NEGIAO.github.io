@@ -38,7 +38,7 @@ node tdt_vector_fetch.mjs --center 114.305,34.827 --delta 0.004 --zoom 16 --laye
 - `--zoom`：级别（15~18已验证）；`--outdir`：每层`<LAYER>.geojson`＋`merge_stats.json`＋`run_info.json`；
 - `--tk`（默认demo）、`--delay`（默认400ms禁调小）、`--max-tiles`（默认500，超限拒绝请缩小范围/分片）；
 - `--zh-keys`：属性键输出为中文（仅供人工查看/出图，生产管线勿用）；默认 ASCII 键，每次运行另写 `field_dictionary.json`；
-- 内置 `--selftest`（裁剪/合并/去重合成用例，7项不过不发版）。
+- 内置 `--selftest`（裁剪/合并/去重/毛刺清洗/孔感知并集/捏合点/三层嵌套/十字交叉审计合成用例，18项不过不发版）。
 - 旧版中间工具（`tdt_full_dump.mjs` 纯采样、`tdt_merge_tiles.mjs` CE合并）功能已全并入最终程序，
   仓库已清理，勿再引用。
 
@@ -412,7 +412,15 @@ node tdt_vector_fetch.mjs --center 114.305,34.827 --delta 0.004 --zoom 16 --laye
 验收（20瓦2730要素）：CE/CK严格重叠≈0（3处源头排房叠如实打标）；
 AB/AP/AD/AM/respt本区本级缺席符合级别规则（非漏网）；
 误删修复三件：去重键100m→1cm、CE/AP整要素弃→buffer盒裁剪、Union面积守恒回退；
-另抓出移植转录bug一枚（Union右采样把`dy`写成`dx`，轴向边全跳过，自检7/7现已全过）。
+另抓出移植转录bug一枚（Union右采样把`dy`写成`dx`，轴向边全跳过，现自检18/18已全过）。
+
+**2026-12-25 拓扑内核升级**（全流程在全局精确整数格网内完成，最后才转精确 Web Mercator WGS-84）：
+- **投影与面积精度**：`pointToLngLat` 改为复用精确 Web Mercator `globalTileToLngLat`（消除线性纬度插值偏差）；鞋带面积改用原点平移 `signedRingArea`（防止 z18 大整数坐标浮点乘积精度丢失）；
+- **半平面多环裁剪加固**：`clipRingHalfPlane` 升级为严格内分类 + Simulation-of-Simplicity `(along, slope)` 交点排序 + `splitRingCycles` 环拆分 + 180° 折返毛刺剥除（修复 `BM` 瓦片边界毛刺自相交）；
+- **孔感知高精度布尔引擎**：`unionPolygons`（`planarOp`）引入局部原点平移、动态高精度量化键（`KEY_Q ≤ 1e6`，替代旧 `1px` 粗取整）、并集判据 `insideUnion`（消除旧奇偶 `pointInRings` 重叠挖 XOR 洞）、`cwFromBack` 捏合点转向 + 净面积守恒；
+- **孔洞保留与完整连通**：`mergeIdPolygons`、`CK`/`BM` 及 `exportFallback` 先在单要素内经 `nestRingsToPolygons`（面积降序 + 扫描线内点 + 偶外奇洞）装配孔洞，再做规范指纹去重、`polygonsTouchOrOverlap`（顶点 + 共线重叠 + 交叉边）接缝连通与安全回退（回退时逐多边形输出，不压入同一 `Polygon`）；输出统一经 `normalizeWgsPolygons` 满足 RFC 7946 绕向；
+- **审计加固**：`auditResidualOverlap` 补全边严格交叉检测（捕获十字交叉重叠）。
+- **实盘验证**（开封金明 z16 十二瓦，`shapely 2.2.0` / GEOS）：`BM` `invalid: Self-intersection 1 → 0`；`CK` `invalid: Self-intersection 2 → 0`、`fallback 2 → 0`、`topo_review 1 → 0`；`CE` `ov 1 (0.7 m²) → 0`、`topo_review 3 → 0`；全部图层 `invalid=0 / unclosed=0 / RFC 7946 绕向错误=0`。
 
 ## 7b. 转标准 MVT（最高目标的落地路径，接上节程序输出）
 
@@ -443,11 +451,11 @@ tdt tile坐标 → MVT geometry（同为4096格网；本程序输出已裁剪去
 
 ## 8. 与腾讯、高德全量的关系（预告）
 
-| 源 | 建筑识别 | 全量待枚举 | 坐标 |
+| 源 | 建筑识别 | 全量覆盖与拓扑（2026-12-25 升级后） | 坐标 |
 |---|---|---|---|
-| 腾讯 | 固定ID 196619 | 其他图层ID（道路/水系/绿地/注记）待按ID分组dump | GCJ02往返+TMS翻转 |
-| 高德 | layer.type=3 | type≠3的层（道路/水系/POI/AOI）待逐type解剖b schema | GCJ02往返+等距y |
-| 天地图 | CE+type2+14位elemid | 本文：默认 20 层清单（+75 码语义目录）+3编码+分级码表+§11定性置信表；解析100%，语义按高/中/低分级（样式无图例者不断言） | CGCS2000≈WGS84直出 |
+| 腾讯 | 固定ID 196619 | 5 频段 2113 已知 ID；不裁剪、整数像素清洗/规范去重、建筑近重复去重、孔感知面 Union、可选 `--clip` | GCJ02往返+TMS翻转 |
+| 高德 | layer.type=3 | 五层全量（poi/road/region/building/transit）；全局 `(R, N)` 整数域跨子瓦接缝缝合、`region` 多 LOD 消重、安全多环 `--clip` | GCJ02往返+等距y |
+| 天地图 | CE+type2+elemid | 默认 20 层清单（+75 码语义目录）+3编码+分级码表+§11定性置信表；SoS 多环裁剪 + 孔感知高精度 Union + RFC 7946 绕向 | CGCS2000≈WGS84直出 |
 
 三源全量都通之后，才能做“同一 bbox 三源对照”（位置偏差≤17m基线已有），
 再做统一 MVT + 统一样式，才是地理数据自由化。
@@ -465,7 +473,7 @@ tdt tile坐标 → MVT geometry（同为4096格网；本程序输出已裁剪去
 | `inventory.json + parsed/*.json` | 你的采样回传物（合入字典的原料，自行留存，不入库） |
 
 ```bash
-# 自检（裁剪/合并/去重合成用例，7项不过不发版）
+# 自检（裁剪/合并/去重/毛刺清洗/孔感知并集/捏合点/三层嵌套/十字交叉审计合成用例，18项不过不发版）
 node tdt_vector_fetch.mjs --selftest
 
 # 最小复现（开封河南大学框，z18，2~4瓦片）

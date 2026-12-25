@@ -1,0 +1,1 @@
+function n(){let n=0;return{next:function(){return++n},isCurrent:function(t){return t===n}}}export{n as t};

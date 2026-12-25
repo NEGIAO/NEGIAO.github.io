@@ -1,0 +1,1 @@
+function e(e,s={}){return{success:!0,code:"OK",...e?{layerId:e}:{},...s}}function s(e,s,c){return{success:!1,code:e,message:s,...c?{layerId:c}:{}}}export{e as n,s as t};

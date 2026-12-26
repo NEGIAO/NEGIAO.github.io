@@ -1,1 +1,0 @@
-import{BaseDecoder as e}from"./geotiff-Bc0ZmHwB.js";var t=class extends e{decodeBlock(e){const t=new DataView(e),o=[];for(let r=0;r<e.byteLength;++r){let e=t.getInt8(r);if(e<0){const n=t.getUint8(r+1);e=-e;for(let t=0;t<=e;++t)o.push(n);r+=1}else{for(let n=0;n<=e;++n)o.push(t.getUint8(r+n+1));r+=e+1}}return new Uint8Array(o).buffer}};export{t as default};

@@ -1,0 +1,1 @@
+import{BaseDecoder as e}from"./geotiff-DWIR95ry.js";var t=class extends e{decodeBlock(e){const t=new DataView(e),n=[];for(let r=0;r<e.byteLength;++r){let e=t.getInt8(r);if(e<0){const o=t.getUint8(r+1);e=-e;for(let t=0;t<=e;++t)n.push(o);r+=1}else{for(let o=0;o<=e;++o)n.push(t.getUint8(r+o+1));r+=e+1}}return new Uint8Array(n).buffer}};export{t as default};

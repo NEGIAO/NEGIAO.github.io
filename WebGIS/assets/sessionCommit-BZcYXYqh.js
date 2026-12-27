@@ -1,0 +1,1 @@
+import{A as t,At as s,_ as a,cn as e,h as n,k as r}from"./index-0rN4P0s0.js";function i(a,e){r({token:a,user:e}),t(e),s();try{n().user=e??null}catch{}}function o(){a(),s();try{n().resetValidation(),e().resetGisInitComplete()}catch{}}export{o as n,i as t};

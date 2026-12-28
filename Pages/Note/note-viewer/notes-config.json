@@ -1,5 +1,16 @@
 {
   "notes": {
+    "google-earth-historical-imagery-timemachine": {
+      "title": "Google Earth 历史影像协议逆向：dbRoot.v5、四叉树包 BFS 与日期解析全解",
+      "description": "基于 GEHi 源码梳理 Google Earth TimeMachine 历史影像查询原理：Keyhole 四叉树寻址、XOR 密钥流与 zlib 解包、dbRoot.v5 与 qp-* 四叉树包 proto2 结构、4 级分波 BFS 剪枝、PackedDate 日期编码与影像 URL 组装。",
+      "category": "tech",
+      "subcategory": "reverse",
+      "tags": ["Google Earth", "历史影像", "TimeMachine", "dbRoot.v5", "四叉树包", "XOR密钥流", "Proto2"],
+      "updated": "2026-12",
+      "hasCode": true,
+      "hasMath": false,
+      "hasMermaid": true
+    },
     "tianditu-vector-full-reverse": {
       "title": "天地图矢量瓦片全量逆向：VTS 通用结构、数据字典与最终程序",
       "description": "天地图矢量瓦片（VTS）全量逆向总纲：36个实测图层与75个样式图层码数据字典、f1~f15私有字段与XOR还原、跨瓦接缝Union拓扑融合，附单文件零依赖取数脚本 tdt_vector_fetch.mjs。",

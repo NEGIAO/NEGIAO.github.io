@@ -1,1 +1,0 @@
-import{BaseDecoder as e}from"./geotiff-CxP1ybYu.js";var t=class extends e{decodeBlock(e){return e}};export{t as default};

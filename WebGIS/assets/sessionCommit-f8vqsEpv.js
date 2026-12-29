@@ -1,0 +1,1 @@
+import{M as t,Mt as s,_ as a,h as e,j as n,k as r,un as i}from"./index-BUledyMi.js";function o(t,a){r({token:t,user:a}),n(a),s();try{e().user=a??null}catch{}}function c(){a(),t(),s();try{e().resetValidation(),i().resetGisInitComplete()}catch{}}export{c as n,o as t};

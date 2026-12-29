@@ -1,1 +1,0 @@
-import{nn as e}from"./index-BUledyMi.js";var n=e({name:"chevron-right",size:24,node:[["path",{d:"m9 18 6-6-6-6",key:"mthhwq"}]]});export{n as t};

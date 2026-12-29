@@ -1,0 +1,1 @@
+.magic-canvas[data-v-bbaad9d9]{pointer-events:none;width:100vw;height:100vh;z-index:calc(var(--z-toast) - 1);opacity:0;background:0 0;transition:opacity .6s cubic-bezier(.34,1.56,.64,1);position:fixed;top:0;left:0}.magic-canvas.active[data-v-bbaad9d9]{opacity:1}

@@ -1,1 +1,0 @@
-import{BaseDecoder as e}from"./geotiff-BXSIsHnR.js";var t=class extends e{decodeBlock(e){return e}};export{t as default};

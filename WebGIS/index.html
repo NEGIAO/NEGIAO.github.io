@@ -16,14 +16,10 @@
             type="image/webp"
         />
 
-        <link
-            rel="preload"
-            href="./images/njnu-media/d-bg2_1.png"
-            as="image"
-            type="image/png"
-            fetchpriority="high"
-            media="(min-width: 768px)"
-        />
+        <!-- 关键外部源预连接与 DNS 预解析（避免 /#/home 首次接口建连多花一次 TLS 握手） -->
+        <link rel="preconnect" href="https://api.negiao.cn" crossorigin />
+        <link rel="dns-prefetch" href="https://negiao-webgis.hf.space" />
+        <link rel="dns-prefetch" href="https://vpn.negiao.cn" />
 
         <!-- 多设备自适应-->
         <meta
@@ -98,9 +94,9 @@
             name="twitter:image"
             content="https://webgis.negiao.cn/images/icon.webp"
         />
-      <script type="module" crossorigin src="./assets/index-BUledyMi.js"></script>
+      <script type="module" crossorigin src="./assets/index-VeO0AKNW.js"></script>
       <link rel="modulepreload" crossorigin href="./assets/rolldown-runtime-DUx2BLdM.js">
-      <link rel="stylesheet" crossorigin href="./assets/index-DRfQ87v-.css">
+      <link rel="stylesheet" crossorigin href="./assets/index-BRpyf62c.css">
     </head>
 
     <body>

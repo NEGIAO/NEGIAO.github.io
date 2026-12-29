@@ -1,0 +1,1 @@
+import{on as a}from"./index-Dm25nv6v.js";var e=a({name:"arrow-up-right",size:24,node:[["path",{d:"M7 7h10v10",key:"1tivn9"}],["path",{d:"M7 17 17 7",key:"1vkiza"}]]});export{e as t};

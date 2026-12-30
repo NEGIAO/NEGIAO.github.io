@@ -1,1 +1,0 @@
-import{Js as s,qs as a}from"./HomeView-BhIpou5Y.js";export{a as default,s as optionsFromCapabilities};

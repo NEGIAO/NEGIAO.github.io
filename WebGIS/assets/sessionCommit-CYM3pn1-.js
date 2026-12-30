@@ -1,1 +1,0 @@
-import{F as t,Lt as s,M as a,P as e,Pn as n,b as r,g as i}from"./index-CKP0MPOb.js";function o(t,n){a({token:t,user:n}),e(n),s();try{i().user=n??null}catch{}}function c(){r(),t(),s();try{i().resetValidation(),n().resetGisInitComplete()}catch{}}export{c as n,o as t};

@@ -1,0 +1,1 @@
+import{F as t,Lt as s,M as a,P as e,b as n,g as r,hn as i}from"./index-Bf7CHYQZ.js";function o(t,n){a({token:t,user:n}),e(n),s();try{r().user=n??null}catch{}}function c(){n(),t(),s();try{r().resetValidation(),i().resetGisInitComplete()}catch{}}export{c as n,o as t};

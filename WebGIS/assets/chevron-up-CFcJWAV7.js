@@ -1,1 +1,0 @@
-import{sn as e}from"./index-Bf7CHYQZ.js";var a=e({name:"chevron-up",size:24,node:[["path",{d:"m18 15-6-6-6 6",key:"153udz"}]]});export{a as t};

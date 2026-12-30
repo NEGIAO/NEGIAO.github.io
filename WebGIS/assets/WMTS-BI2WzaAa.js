@@ -1,1 +1,0 @@
-import{Gs as s,Ws as a}from"./HomeView-CV7ZQy0R.js";export{a as default,s as optionsFromCapabilities};

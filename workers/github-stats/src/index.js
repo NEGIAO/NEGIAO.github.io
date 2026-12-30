@@ -738,6 +738,13 @@ async function handleDistrictGeoJson(url, ctx) {
         const trigger = await fetch(triggerUrl, {
             headers: { 'User-Agent': WORKER_UA },
         });
+        if (trigger.status === 404) {
+            return jsonResponse(
+                { ok: false, error: 'district code not found', detail: `export HTTP 404 (${code}, year=${year})` },
+                404,
+                { 'Cache-Control': 'no-store', 'X-Cache-Status': 'ERROR' },
+            );
+        }
         if (!trigger.ok) throw new Error(`export HTTP ${trigger.status}`);
         const info = await trigger.json();
         // 上游有两种 filepath（源码 app.js / routes/vector.js）：
@@ -798,6 +805,70 @@ async function handleDistrictGeoJson(url, ctx) {
 }
 
 /**
+ * 修复上游 /search 对村级（level=cun）返回截断编码（XXXXXX000000）的问题：
+ * 按省/市/县/乡去重并发查 /api/tree/villages，匹配出真实 12 位村级编码。
+ * 受 CF Worker 单次子请求上限约束，最多查 20 个不同乡镇。
+ */
+async function resolveBrokenVillageCodes(items, year = '2023') {
+    const broken = items.filter(
+        (item) =>
+            item.level === 'cun' &&
+            /^\d{6}000000$/.test(item.code) &&
+            item.provinceName &&
+            item.townName,
+    );
+    if (broken.length === 0) return;
+
+    const townKeyOf = (item) =>
+        `${item.provinceName}|${item.cityName}|${item.countyName}|${item.townName}`;
+    const groups = new Map();
+    for (const item of broken) {
+        const key = townKeyOf(item);
+        if (!groups.has(key)) groups.set(key, item);
+        if (groups.size >= 20) break;
+    }
+
+    const villageLists = new Map();
+    await Promise.all(
+        [...groups.entries()].map(async ([groupKey, sample]) => {
+            const params = new URLSearchParams({ year });
+            if (sample.provinceName) params.set('province', sample.provinceName);
+            if (sample.cityName) params.set('city', sample.cityName);
+            if (sample.countyName) params.set('county', sample.countyName);
+            if (sample.townName) params.set('town', sample.townName);
+            try {
+                const res = await fetch(`${DISTRICT_UPSTREAM}/api/tree/villages?${params}`, {
+                    headers: { 'User-Agent': WORKER_UA },
+                });
+                if (!res.ok) return;
+                const payload = await res.json();
+                if (Array.isArray(payload?.data)) {
+                    villageLists.set(groupKey, payload.data);
+                }
+            } catch {
+                // 单乡镇回查失败不影响其余搜索结果
+            }
+        }),
+    );
+
+    for (const item of broken) {
+        const candidates = villageLists.get(townKeyOf(item));
+        if (!candidates || candidates.length === 0) continue;
+        const prefix = `${item.provinceName}${item.cityName}${item.countyName}${item.townName}`;
+        const bareName = item.name.startsWith(prefix) ? item.name.slice(prefix.length) : item.name;
+        const matched =
+            candidates.find((v) => v && v.name === bareName) ||
+            [...candidates]
+                .filter((v) => v && typeof v.name === 'string' && v.name && item.name.endsWith(v.name))
+                .sort((a, b) => b.name.length - a.name.length)[0];
+        const realCode = String(matched?.code || '').trim();
+        if (/^\d{12}$/.test(realCode) && !realCode.endsWith('000000')) {
+            item.code = realCode;
+        }
+    }
+}
+
+/**
  * 名称搜索：把上游 SSE 事件流汇聚为普通 JSON 数组。
  * @param url 请求 URL（keyword）
  * @param ctx Worker ctx
@@ -812,7 +883,11 @@ async function handleDistrictSearch(url, ctx) {
             { 'Cache-Control': 'no-store' },
         );
     }
-    const path = `/api/district/search?keyword=${encodeURIComponent(keyword)}`;
+    const year = /^\d{4}$/.test(url.searchParams.get('year') || '')
+        ? url.searchParams.get('year')
+        : '2023';
+    // v=2 用于跳过修复前缓存的截断村级编码（XXXXXX000000）
+    const path = `/api/district/search?v=2&year=${year}&keyword=${encodeURIComponent(keyword)}`;
     const key = districtCacheKey(path);
     const hit = await cachedResponse(key, 'HIT');
     if (hit) return hit;
@@ -843,6 +918,7 @@ async function handleDistrictSearch(url, ctx) {
             }
             if (data.length >= 100) break;
         }
+        await resolveBrokenVillageCodes(data, year);
         const response = jsonResponse(districtEnvelope(data, 'ruiduobao-search', DISTRICT_SEARCH_TTL), 200, {
             'Cache-Control': `public, max-age=${DISTRICT_SEARCH_TTL}`,
         });

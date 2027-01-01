@@ -1,0 +1,1 @@
+import{t as r}from"./pako.esm-CobjgXoQ.js";import{BaseDecoder as e}from"./geotiff-DACz5Anf.js";var o=class extends e{decodeBlock(e){return r(new Uint8Array(e)).buffer}};export{o as default};

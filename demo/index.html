@@ -82,12 +82,15 @@
     </div>
 
     <footer>
-        <p>&copy; 2026 NEGIAO's WebGIS. All rights reserved.</p>
+        <p>&copy; <span id="current-year">2027</span> NEGIAO's WebGIS. All rights reserved.</p>
         <p style="margin-top: 8px;">
             <a href="privacy.html">Privacy Policy</a> | 
             <a href="terms.html">Terms of Service</a>
         </p>
     </footer>
 
+    <script>
+        document.getElementById('current-year').textContent = new Date().getFullYear();
+    </script>
 </body>
 </html>

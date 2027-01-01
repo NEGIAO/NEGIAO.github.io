@@ -484,7 +484,7 @@
         ['合作与技术交流', 'Cooperation and technical exchange'],
         ['开源项目与代码', 'Open source projects and code'],
         ['在线交流沟通', 'Online communication'],
-        ['&copy; <span id="current-year">2026</span> NEGIAO. All rights reserved.', '&copy; <span id="current-year">2026</span> NEGIAO. All rights reserved.'],
+        ['&copy; <span id="current-year">2027</span> NEGIAO. All rights reserved.', '&copy; <span id="current-year">2027</span> NEGIAO. All rights reserved.'],
 
         // —— 404 页面 ——
         ['页面未找到', 'Page Not Found'],

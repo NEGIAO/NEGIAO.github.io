@@ -843,7 +843,7 @@
               <span class="footer__tagline">WebGIS &amp; Geospatial Engineering</span>
             </div>
             <p class="footer__copyright-text">
-              &copy; <span id="current-year">2026</span> NEGIAO. Crafted with precision &amp; spatial intelligence.
+              &copy; <span id="current-year">2027</span> NEGIAO. Crafted with precision &amp; spatial intelligence.
             </p>
           </div>
 
@@ -1003,6 +1003,10 @@
           });
         });
       }
+
+      // 7. 自动更新页脚版权年份
+      var yearEl = document.getElementById('current-year');
+      if (yearEl) yearEl.textContent = new Date().getFullYear();
     })();
   </script>
 </body>

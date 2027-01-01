@@ -43,8 +43,11 @@
     </div>
 
     <footer>
-        <p>&copy; 2026 NEGIAO's WebGIS | <a href="index.html">Home</a> | <a href="privacy.html">Privacy Policy</a></p>
+        <p>&copy; <span id="current-year">2027</span> NEGIAO's WebGIS | <a href="index.html">Home</a> | <a href="privacy.html">Privacy Policy</a></p>
     </footer>
 
+    <script>
+        document.getElementById('current-year').textContent = new Date().getFullYear();
+    </script>
 </body>
 </html>

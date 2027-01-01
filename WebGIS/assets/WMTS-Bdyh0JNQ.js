@@ -1,1 +1,0 @@
-import{oc as o,sc as s}from"./HomeView-BGSGhg-S.js";export{o as default,s as optionsFromCapabilities};

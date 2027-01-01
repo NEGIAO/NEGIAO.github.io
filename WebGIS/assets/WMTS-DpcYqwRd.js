@@ -1,1 +1,0 @@
-import{ac as a,ic as e}from"./HomeView-BjMVWPlV.js";export{e as default,a as optionsFromCapabilities};

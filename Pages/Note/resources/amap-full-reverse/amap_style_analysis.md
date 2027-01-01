@@ -240,7 +240,13 @@
 
 验证（天安门 z14，全 5 层）：建筑 2611 全带 `style_class=建筑物`；道路 1628 分为 巷道 1238 / 支路 105 / 次干 74…；`region_water` 24 全部 `region_class2=水面`、`#B2CEFE`。`--selftest` 27/27 通过。
 
-## 9. 复现
+## 9. 复现与官方图标雪碧图（2027-01-01 补充）
+
+- **17 张官方 `512×1024` 图标雪碧图**：`https://o4.amap.com/icon/2.0.2.45/v1/1_0_s/icons_{id}?key=<你的key>`，有效编号为 `1, 4, 7, 8, 9, 11, 23, 24, 26, 50, 51, 53, 64, 69, 71, 103, 106`（`icons_200` 为 404 XML，跳过）。
+- **网格索引为 1-based**：`cell = iconIndex - 1`，`cols = spriteWidth // gridWidth`，`col = cell % cols`，`row = cell // cols`（例如 `icons_50` 第 0 格为空白透明格）。
+- **无远端字体/SDF 请求**：演示页文字由客户端绘制；MapLibre 复现时可搭配公共 SDF `glyphs` 与 `localIdeographFontFamily`。
+- **`20014|2` 配色陷阱**：样式 JSON 中 `20014|2`（水系线/运河）的 `fillColor`/`strokeColor` 实为占位 `#000000`（而 `fontFillColor` 为 `#2E68C1`），渲染水系线时应忽略 `#000000` 并回退水体蓝色（如 `#8DB5F5`）。
+- **线上 Rust 复现服务**：`vpn.negiao.cn/src/backend/amap-mvt/`（离线编译器 `scripts/sync_amap_assets.py` 已打包 552 个官方图标为 `@1x/@2x` MapLibre sprite）。
 
 ```bash
 # 取可读样式（与 pbf 同源）

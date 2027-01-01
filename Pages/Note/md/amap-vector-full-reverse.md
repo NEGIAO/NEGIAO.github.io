@@ -327,9 +327,12 @@ inner   = (ix+sw)·2^(33-res-z)，再 c2d(c)=c·180/2^31
 
 ## 5. zoom 差异与 resolution
 
-- 数据只存在于 **z12 与 z14** 两级。**z16 实测返回空壳瓦片**（82B，gzip 正常解出但
-  Result 内无任何 Tile/Layer，status 仍为 OK）——接口受理请求但不供数，
-  z14 瓦片内嵌 z15 子层即数据的最实粒度；更高清由客户端渲染层解决。
+- **2027-01-01 全级别实测修正**：`web_map/get_tile` 实际在 **6 个离散级别**返回真实矢量数据：**`z = 3, 6, 8, 10, 12, 14`**（`z=0..2` 返回 `infocode=20000`；`z=4,5,7,9,11,13,15,16,17,18` 均返回 79–84 B 空壳瓦片）。
+  - `z=3`：海岸线/国界省界/大江大河（`region` `20014`/`20038`/`pg:null`，`maxZoom=9`）+ 城市/海名 `poi`（`10002`）。因此渲染 `Z=6..9` 标准墨卡托瓦片时需叠加 `z=3` 的 `region`/`region_line` 作底图。
+  - `z=6`/`z=8`：`road` 高速/国道/主干、`region` 铁路、`poi` 地标。
+  - `z=10`/`z=12`：`transit`、`road`（`type=2` 变体实测**包含 `poi` 与带路名 `road`**，修正旧文档“z12 无 poi”记载）、`region`。
+  - `z=14`：独立包含全套城市要素（`type=1` 含 4× `z=15` `building`、`type=2` 含 4× `z=15` `poi` 与道路名）。
+  - `amap_vector_fetch.mjs` CLI 默认仍聚焦 `12/14` 导出脚本场景（未改动既有命令行行为）。
 - 同一瓦片内各层 resolution 不同：building=18（网格最密，z14 瓦片拆成 2×2 个 z15 子层），
   road 主体 13、poi 12、region 12（少量 13）。
 - Layer 头的 z/x/y 是 **z15 子瓦片号**；凡发现"建筑坐标整体偏移半城"，
@@ -357,7 +360,9 @@ WGS84→GCJ02→WGS84 往返非精确互逆（残留米级），自检容差 5m�
 
 ## 7. 转标准 MVT（最高目标的落地路径）
 
-输出 GeoJSON 已可作中转，路径：
+> **2027-01-01 已落地**：纯 Rust 零 C 依赖服务 `amap-mvt`（`vpn.negiao.cn/src/backend/amap-mvt/`，在线演示 `https://vpn.negiao.cn/amap-mvt/`）已实现 `z=3,6,8,10,12,14` 全级别抓取、双变体合并、GCJ-02→WGS-84 重投影至标准 `EPSG:3857` MVT 2.1（8 单几何图层：`region`/`region_line`/`building`/`road`/`transit_polygon`/`transit_line`/`transit_point`/`poi`，extent `4096` / buffer `64`），并离线打包 17 张官方 `icons_*` 雪碧图（552 图标）实现 3D 拉伸建筑、高速盾牌与深色主题渲染。
+
+输出 GeoJSON 仍可作离线中转，要点：
 
 - 几何：`path2coords` 流 → 环 → MVT `Polygon/LineString/Point`，extent 4096；
   用 `resolution`（18/12/13）把 layer 的 z15 子瓦片 fold 回 z14（或保持 15）。

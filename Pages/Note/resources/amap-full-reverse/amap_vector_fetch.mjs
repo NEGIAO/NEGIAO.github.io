@@ -8,20 +8,21 @@
 //   --bbox/--center 输入输出统一 WGS-84（瓦片按 GCJ-02 编号，内部自动换算）;
 //   --clip: 可选；按输入 WGS-84 bbox 精确裁剪点/线/面（不传时仍输出整要素）;
 //   --layers: all 或逗号指定 poi,road,region,building,transit（自动选数据变体，见下）;
-//   --zoom: 数据级别，仅 12/14 有数据（14 含全部五层，12 无 poi/building）;
+//   --zoom: 有效数据级别 3 / 6 / 8 / 10 / 12 / 14（默认 14；14 含全部五层与建筑，3/6/8/10/12 含对应级别路网/区域/注记）;
+//   --drop-label-lines: 可选；跳过无名的 label_only 样条中心线（如 20014|2 宽河注记线、20040|* 山脉注记线）;
+//   --raw-attrs: 可选；在默认精简属性后追加完整 wire/调试/拓扑字段（tile/layer_tile/mainKey/subKey/keySrc/name_* 等）;
 //   --key: 高德 key（必填，白名单含调用方域名）; --delay 默认 400ms 禁调小.
-//   样式对照（可选）：同目录放 amap_style_class_map.json 即自动加载，每个要素额外输出
-//     style_kind/style_class/style_conf/style_color/style_zoom（mainKey 决定类别组），
-//     poi_class / poi_conf / poi_source（(mainKey|subKey) 联合查表；subKey 单独无意义）、region_class2（按官方填充色相分的 水面/绿地/地块底色/其他面）。
-//   mainKey/subKey 会被编码端省略，本脚本按逆向结论补全并写 keySrc/mainKeyWire/subKeyWire（见 amap_style_analysis.md §11）：
-//     subKey 缺省=1；mainKey 缺省=该层默认组（poi 12024 / region 30001 / building 55001）；road 少数组无法归组则保留 null。
-//     映射由官方样式 2.0.2.45 生成，见 amap_style_analysis.md；缺文件时行为与旧版完全一致。
+//   样式与属性字典（自动加载同目录 amap_style_class_map.json 与 amap_style_compiled.json）：
+//     每层首两列统一为 render_cls（矢量瓦片符号/渲染分类，可直接唯一值符号化）与 style_code（mainKey|subKey）；
+//     默认仅输出干净、去重、排好序的 GIS 常用字段（5–9 列），无嵌套对象与杂乱内部键。
+//     mainKey/subKey 在解码端按逆向结论补全（见 amap_style_analysis.md §11）：
+//       subKey 缺省=1；mainKey 缺省=该层默认组（poi 12024 / region 30001 / building 55001）。
 //   --bygeom: 只出 point/line/polygon.geojson 三个文件（不再按层分文件），
-//     每个要素带统一分类键 layer_subkey=层码:subKey（缺席留空）+ _layer 来源层，供 QGIS 跨地区复用符号.
-//   数据变体（实测 z14 单瓦双变体对照，固定映射）：
-//     type=1 包 = road(1) + region(2) + building(3) + transit(4)；
-//     type=2 包 = poi(0) + transit(4)（无 road/region/building，旧代码按 type2 取 road/region 必然空）;
-//   故 poi→type2；road/region/building→type1；transit 哪边都行（两者都抓时几何去重兜底）。
+//     首列置 _layer / render_cls / style_code / layer_style，供 QGIS 跨地区复用符号.
+//   数据变体（实测双变体对照，固定映射）：
+//     type=1 包 = road(1，多无名) + region(2) + building(3) + transit(4)；
+//     type=2 包 = poi(0) + road(1，含路名/盾牌) + transit(4，含线名/站名)；
+//   故 poi→type2；region/building→type1；road/transit→type2(先)+type1(后) 并按几何合并名称与盾牌。
 // 遵守高德服务条款；仅用于小范围格式研究。
 import fs from "fs";
 import path from "path";
@@ -273,20 +274,41 @@ function itemsOf(group) {
 	}
 	return out;
 }
-// 全字段属性提取: 除几何流外全部进 properties（含未知字段 fN），不丢任何属性
-// 结构列固定：uid/rank 缺席填 null（同上）；其余内容字段缺席即缺席
+// 全字段属性提取: 除几何流外全部进 properties（含未知字段 fN），不丢任何属性；
+// 多语言对象扁平化为 name/name_zh/name_loc/name_en/name_multi/name_lang/name_f4（兼容 QGIS / Shapefile）。
+// 结构列固定：uid/rank 缺席填 null（同上）；其余内容字段缺席即缺席。
 const GEO_KEYS = new Set(["pos", "polygon", "line", "polygons"]);
+const LANG_KEYS = new Set(["nameZh", "nameLoc", "nameEng", "nameMulti"]);
 const STRUCT_KEYS = new Set(["uid", "rank"]);
+function firstLangName(arr) {
+	return (Array.isArray(arr) && arr[0] && typeof arr[0].name === "string" && arr[0].name) ? arr[0].name : "";
+}
 function propsOf(f) {
 	const p = {};
 	for (const [k, v] of Object.entries(f)) {
-		if (GEO_KEYS.has(k)) continue;
+		if (GEO_KEYS.has(k) || LANG_KEYS.has(k)) continue;
 		if (Array.isArray(v)) { if (v.length) p[k] = v.length === 1 ? v[0] : v; }
 		else if (v !== "" && v !== null && v !== undefined) p[k] = v;
 	}
 	for (const k of STRUCT_KEYS) if (!(k in p)) p[k] = null;
-	const nm = (f.nameZh && f.nameZh[0] && f.nameZh[0].name) || (f.nameLoc && f.nameLoc[0] && f.nameLoc[0].name) || "";
+	const nameZh = firstLangName(f.nameZh);
+	const nameLoc = firstLangName(f.nameLoc);
+	const nameMulti = firstLangName(f.nameMulti);
+	const nameEn = firstLangName(f.nameEng);
+	const nm = nameZh || nameLoc || nameMulti || nameEn;
 	if (nm) p.name = nm;
+	if (nameZh) p.name_zh = nameZh;
+	if (nameLoc) p.name_loc = nameLoc;
+	if (nameEn) p.name_en = nameEn;
+	if (nameMulti) p.name_multi = nameMulti;
+	const lang = (f.nameLoc && f.nameLoc[0] && f.nameLoc[0].lang)
+		|| (f.nameZh && f.nameZh[0] && f.nameZh[0].lang)
+		|| (f.nameMulti && f.nameMulti[0] && f.nameMulti[0].lang)
+		|| (f.nameEng && f.nameEng[0] && f.nameEng[0].lang)
+		|| "";
+	if (lang) p.name_lang = lang;
+	const f4 = f.nameLoc && f.nameLoc[0] && f.nameLoc[0].f4;
+	if (Array.isArray(f4) && f4.length) p.name_f4 = f4.join(",");
 	if (f.mainBuildingHeight !== undefined) p.height_m = f.mainBuildingHeight; // 语义别名
 	return p;
 }
@@ -983,26 +1005,245 @@ function resolveKeys(layerName, mainKey, subKey) {
 	return { mk, sk, mkSrc, skSrc };
 }
 
-// ---- 官方样式映射（amap_style_class_map.json，与脚本同目录；缺失则整体跳过） ----
+// ---- 官方样式映射（amap_style_class_map.json 与 amap_style_compiled.json，同目录；缺失优雅降级） ----
 // 来源：https://o4.amap.com/style/2.0.2.45/v1/json/1_0_s_migrate（与同路径 pbf 同源，见 amap_style_analysis.md）
-// 作用：mainKey → 类别组（road 等级 / region 面 / poi 组 …）、subKey → POI 图标类、region 子类填充色。
+const VALID_ZOOMS = [3, 6, 8, 10, 12, 14];
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 let STYLE_MAP = null;
 function styleMap() {
 	if (STYLE_MAP !== null) return STYLE_MAP;
 	try {
-		const p = path.join(path.dirname(fileURLToPath(import.meta.url)), "amap_style_class_map.json");
-		STYLE_MAP = JSON.parse(fs.readFileSync(p, "utf8"));
+		STYLE_MAP = JSON.parse(fs.readFileSync(path.join(SCRIPT_DIR, "amap_style_class_map.json"), "utf8"));
 	} catch {
-		STYLE_MAP = false; // 没有映射文件时不报错、不改变既有输出
+		STYLE_MAP = false;
 	}
 	return STYLE_MAP;
 }
+let COMPILED_STYLE = null;
+function compiledStyle() {
+	if (COMPILED_STYLE !== null) return COMPILED_STYLE;
+	try {
+		COMPILED_STYLE = JSON.parse(fs.readFileSync(path.join(SCRIPT_DIR, "amap_style_compiled.json"), "utf8"));
+	} catch {
+		COMPILED_STYLE = false;
+	}
+	return COMPILED_STYLE;
+}
+function pickStyleSeg(segs, z) {
+	if (!Array.isArray(segs) || !segs.length) return null;
+	const exact = segs.find((s) => {
+		const z0 = s.z0 ?? s.z?.[0] ?? 0;
+		const z1 = s.z1 ?? s.z?.[1] ?? 30;
+		return z0 <= z && z <= z1;
+	});
+	if (exact) return exact;
+	let best = segs[0], bestDist = Infinity;
+	for (const s of segs) {
+		const z0 = s.z0 ?? s.z?.[0] ?? 0;
+		const z1 = s.z1 ?? s.z?.[1] ?? 30;
+		const d = z < z0 ? z0 - z : z - z1;
+		if (d < bestDist) { bestDist = d; best = s; }
+	}
+	return best;
+}
+function lookupRegionSeg(compiled, sm, mk, sk, z) {
+	const key = `${mk ?? 30001}|${sk ?? 1}`;
+	const cSeg = compiled && compiled.region ? pickStyleSeg(compiled.region[key], z) : null;
+	const mSeg = sm && sm.regionSub ? pickStyleSeg(sm.regionSub[key], z) : null;
+	if (!cSeg && !mSeg) return null;
+	return {
+		color: cSeg?.fc ?? mSeg?.color ?? null,
+		cls: mSeg?.cls ?? (cSeg?.rc ? REGION_CLASS_ZH[cSeg.rc] : null) ?? null,
+		rc: cSeg?.rc ?? null,
+	};
+}
+function lookupRoadSeg(compiled, mk, sk, z) {
+	if (!compiled || !compiled.road || mk == null) return null;
+	const segs = compiled.road[`${mk}|${sk}`] || compiled.road[`${mk}|1`];
+	return pickStyleSeg(segs, z);
+}
+function lookupPoiSeg(compiled, mk, sk, z) {
+	if (!compiled || !compiled.poi) return null;
+	const m = mk ?? 12024;
+	const segs = compiled.poi[`${m}|${sk}`] || compiled.poi[`12024|${sk}`];
+	return pickStyleSeg(segs, z);
+}
+function lookupBuildingStyle(compiled, sk) {
+	if (compiled && compiled.building) {
+		const hit = compiled.building[String(sk)] || compiled.building["1"];
+		if (hit) return { rc: hit.rc, wc: hit.wc };
+	}
+	return { rc: "#F5F3EE", wc: "#EBE8E1" };
+}
 
-// 面类判定以官方样式填充色为准（styleCls 由 styleMap().regionSub 的 hexa→hue 得到），几何规则仅兜底。
-// 【纠错】旧版把 (mainKey=null, subKey=3) 判成 builtup；实测该组补全 mainKey=30001 后样式色为 #B4EBAF（绿地），
-// 栅格像素核验：该桶 2280 个样点中位色 #D1E8AC，绿 1200 / 灰 958 —— 是"公园+园内道路"的混合，本质是绿地。
-// 故 builtup 桶取消，全部并入 green；原有 region_builtup 输出不再生成（见 amap_style_analysis.md §5/§11）。
 const REGION_CLASSES = ["water", "green", "parcel", "harbor", "airport", "top", "other", "line"];
+const REGION_CLASS_ZH = {
+	water: "水面",
+	green: "绿地",
+	parcel: "街区地块",
+	harbor: "港口",
+	airport: "机场",
+	top: "顶层小面",
+	other: "其他面",
+	line: "区域线",
+};
+const ROAD_MAIN_CLASS = {
+	20001: "高速路",
+	20002: "国道",
+	20003: "主干道",
+	20004: "省道",
+	20007: "次干道",
+	20008: "支路",
+	20009: "巷道/内部道路",
+	20010: "铁路",
+	20011: "水系线/海岸线",
+	20012: "小区内部路",
+	20013: "园区内部路",
+	20014: "水系/河流线",
+	20015: "轨道交通线",
+	20016: "步行街/特殊路",
+	20017: "桥梁/隧道/场地线",
+	20018: "在建道路",
+	20020: "绿道",
+	20023: "铁路干线",
+	20024: "景区道路",
+	20030: "铁路/灰色干线",
+	20038: "国界/省界线",
+	20040: "山脉注记线",
+};
+const ROAD_SUB_CLASS = {
+	1: "常规路面",
+	2: "立交/出入口",
+	3: "隧道",
+	5: "支路变体",
+	9: "在建工程",
+	10: "在建工程",
+	11: "在建工程",
+};
+function regionLineClassOf(mk, sk, roadCls) {
+	if (mk === 20014 && sk === 2) return "宽河注记线(无实线)";
+	if (mk === 20014 && sk === 1) return "窄河/水系线";
+	if (mk === 20011) return "海岸线/水系边线";
+	if (mk === 20040) return "山脉注记线(无实线)";
+	if (mk === 20038) return "国界/省界线";
+	if (mk === 20010 || mk === 20023 || mk === 20030) return "铁路线";
+	if (mk === 20017) return "场地/设施线";
+	return roadCls || "区域线";
+}
+function isGarbageClassLabel(cls) {
+	return !cls || cls.includes("未分类") || cls.includes("兜底") || cls.includes("未定级");
+}
+function resolvePoiRenderClass(mk, sk, icon, styleColor, poiKeyCls, mkCls, sm) {
+	if (icon) {
+		const icCls = sm && sm.iconClass ? sm.iconClass[icon] : null;
+		if (icCls) return icCls;
+		if (poiKeyCls) return poiKeyCls;
+		return `图标:${icon}`;
+	}
+	if (poiKeyCls) return poiKeyCls;
+	if (mk === 10002) return "水系名称";
+	if (mk === 10007) return "地标/景点注记";
+	if (mk === 10031) return "广场注记";
+	if (mk === 10005) return "轨道/公交注记";
+	if (mk === 10001) return "公共交通注记";
+	if (styleColor === "#9DA7C2") return "楼栋号/门牌";
+	if (styleColor === "#989DAB") return "写字楼/地址注记";
+	if (!isGarbageClassLabel(mkCls)) return mkCls;
+	return `注记:${mk ?? 12024}|${sk}`;
+}
+function resolveRoadRenderClass(mk, mkCls) {
+	if (mk != null && ROAD_MAIN_CLASS[mk]) return ROAD_MAIN_CLASS[mk];
+	if (!isGarbageClassLabel(mkCls)) return mkCls;
+	return mk != null ? `道路(${mk})` : "未定级道路";
+}
+function resolveRegionRenderClass(mk, sk, drawOrder, regionClass) {
+	if (regionClass === "water") return "水面";
+	if (regionClass === "green") {
+		if (mk === 30002 && (sk === 19 || sk === 20 || sk === 21 || sk === 28)) return "休闲/体育绿地";
+		return "绿地";
+	}
+	if (regionClass === "airport") return "机场";
+	if (regionClass === "harbor") return "港口码头";
+	if (regionClass === "top") return "广场/顶层设施";
+	if (mk === 30003) return "专题/场站功能面";
+	if (mk === 30002) {
+		if ([11, 23, 30, 38, 48].includes(sk)) return "商业/综合体地块";
+		if ([3, 25, 31, 34, 42, 43, 53].includes(sk)) return "科教/公共机构地块";
+		if ([8, 29, 36, 45].includes(sk)) return "医疗/卫生地块";
+		if ([7, 24, 35, 49, 54].includes(sk)) return "文体/特色暖色地块";
+		if ([19, 20, 21, 28].includes(sk)) return "休闲/体育绿地";
+		if (sk === 22) return "场馆/半透明底板";
+		if ([1, 2, 4, 12, 32, 41].includes(sk)) return "常规街区地块";
+	}
+	if (mk === 30001) {
+		if (sk === 30) return "文体/特色暖色地块";
+		if ([1, 4, 29, 31].includes(sk)) return "常规街区地块";
+	}
+	if (mk === 30005 && sk <= 6) return "常规街区地块";
+	if (regionClass === "parcel") return `其他地块(${mk ?? 30001}|${sk})`;
+	return "其他面";
+}
+function resolveRegionLineRenderClass(mk, sk, isLabelOnly, mkCls) {
+	if (mk === 20014 && sk === 2) return "宽河注记线(无实线)";
+	if (mk === 20040) return "山脉注记线(无实线)";
+	if (mk === 20014 && sk === 1) return "窄河/水系线";
+	if (mk === 20011) return "海岸线/水系边线";
+	if (mk === 20038) return "国界/省界线";
+	if (mk === 20010 || mk === 20023 || mk === 20030) return "铁路线";
+	if (mk === 20017) return "场地/设施线";
+	if (isLabelOnly) return "注记引导线(无实线)";
+	if (mk != null && ROAD_MAIN_CLASS[mk]) return ROAD_MAIN_CLASS[mk];
+	if (!isGarbageClassLabel(mkCls)) return mkCls;
+	return `区域线(${mk ?? ""}|${sk})`;
+}
+function resolveBuildingRenderClass(sk) {
+	if (sk === 11) return "公共/科教建筑";
+	if (sk === 13 || sk === 23) return "医疗/服务建筑";
+	if (sk === 18) return "商业/历史建筑";
+	if (sk === 20 || sk === 26) return "综合体/商场建筑";
+	if (sk === 21 || sk === 22 || sk === 24 || sk === 25) return "玻璃幕墙/特殊建筑";
+	return "常规建筑";
+}
+function resolveTransitRenderClass(cont, mk, sk, icon, styleColor, poiKeyCls, mkCls, sm) {
+	if (cont === "lines") return "轨道交通线";
+	if (cont === "points") {
+		if (mk === 10005 && sk === 54) return "地铁站";
+		if (mk === 10005 && sk === 41) return "公交线路编号";
+		const cls = resolvePoiRenderClass(mk, sk, icon, styleColor, poiKeyCls, mkCls, sm);
+		return (cls.startsWith("注记:") || cls.startsWith("图标:")) ? "交通站点" : cls;
+	}
+	return "轨道交通场站";
+}
+function applyRoadStyle(rec, rs, isLabelOnly) {
+	if (!rs) return;
+	if (isLabelOnly) {
+		if (rs.fs != null) rec.font_size = rs.fs;
+		if (rs.ffc) rec.font_color = rs.ffc;
+		if (rs.fsc) rec.font_halo = rs.fsc;
+		return;
+	}
+	if (rs.fc && !(rs.fc === "#000000" && rs.w == null)) rec.style_color = rs.fc;
+	if (rs.sc && !(rs.sc === "#000000" && rs.sw == null)) rec.stroke_color = rs.sc;
+	if (rs.w != null) rec.line_w = rs.w;
+	if (rs.sw != null) rec.stroke_w = rs.sw;
+	if (rs.lt != null) rec.line_type = rs.lt;
+	if (rs.st != null) rec.stroke_type = rs.st;
+	if (rs.fs != null) rec.font_size = rs.fs;
+	if (rs.ffc) rec.font_color = rs.ffc;
+	if (rs.fsc) rec.font_halo = rs.fsc;
+}
+function applyPoiStyle(rec, ps) {
+	if (!ps) return;
+	if (ps.c) rec.style_color = ps.c;
+	if (ps.sc) rec.halo_color = ps.sc;
+	if (ps.fs != null) rec.font_size = ps.fs;
+	if (ps.ic) rec.icon = ps.ic;
+	if (ps.bg) rec.bg_icon = ps.bg;
+	if (ps.bs != null) rec.icon_scale = ps.bs;
+	if (ps.sw != null) rec.icon_w = ps.sw;
+	if (ps.sh != null) rec.icon_h = ps.sh;
+	if (ps.fl != null) rec.style_flags = ps.fl;
+}
 function regionClassOf(mainKey, subKey, drawOrder, isLine, styleCls) {
 	if (isLine) return "line";                          // region 线组（mk=20017/20010/20014/20011, res 13/15）
 	if (styleCls === "水面") return "water";            // 官方填色蓝（30001|2/30001|6 #B2CEFE 等）
@@ -1014,11 +1255,13 @@ function regionClassOf(mainKey, subKey, drawOrder, isLine, styleCls) {
 	return "other";
 }
 
-// 从单个 parsed tile 提取要素到全局精确整数格网 (R, N)（不做浮点投影/纠偏/裁剪）
-function extractTileFeaturesInt(parsed, layerName) {
+// 从单个 parsed tile 提取要素到全局精确整数格网 (R, N)（含完整属性、统一分类与官方编译样式）
+function extractTileFeaturesInt(parsed, layerName, opts = {}) {
 	const recs = [];
 	const wantClass = layerName.startsWith("region_") ? layerName.slice(7) : null;
 	const sm = styleMap();
+	const compiled = compiledStyle();
+	const z0 = parsed.z;
 	for (const l of parsed.layers) {
 		if (wantClass ? l.name !== "region" : l.name !== layerName || !l.load) continue;
 		const groupSets = l.type === 2
@@ -1033,53 +1276,150 @@ function extractTileFeaturesInt(parsed, layerName) {
 				for (const { meta, feats: its } of itemsOf(g)) {
 					const isLine = l.type === 2 && cont === "lines";
 					const rk = resolveKeys(l.name, g.mainKey, g.subKey);
-					let styleSeg = null;
-					if (sm && l.type === 2 && !isLine) {
-						const segs = sm.regionSub[`${rk.mk}|${rk.sk}`] || [];
-						const z0 = parsed.z;
-						styleSeg = segs.find((x) => x.z[0] <= z0 && z0 <= x.z[1])
-							|| segs.slice().sort((a, b) => Math.abs(a.z[0] - z0) - Math.abs(b.z[0] - z0))[0]
-							|| null;
-					}
-					const regionClass = l.type === 2
-						? regionClassOf(rk.mk, rk.sk, meta.drawOrder, isLine, styleSeg ? styleSeg.cls : null)
+					const keyPair = rk.mk != null ? `${rk.mk}|${rk.sk}` : `|${rk.sk}`;
+					const regSeg = (l.type === 2 && !isLine) || (l.type === 4 && cont === "polygons")
+						? lookupRegionSeg(compiled, sm, rk.mk, rk.sk, z0)
 						: null;
+					const regionClass = l.type === 2
+						? regionClassOf(rk.mk, rk.sk, meta.drawOrder, isLine, regSeg ? regSeg.cls : null)
+						: (l.type === 4 && cont === "polygons")
+							? regionClassOf(rk.mk, rk.sk, meta.drawOrder, false, regSeg ? regSeg.cls : null)
+							: null;
 					if (wantClass && regionClass !== wantClass) continue;
+					const roadSeg = (l.type === 1 || isLine || (l.type === 4 && cont === "lines"))
+						? lookupRoadSeg(compiled, rk.mk, rk.sk, z0)
+						: null;
+					const poiSeg = (l.type === 0 || (l.type === 4 && cont === "points"))
+						? lookupPoiSeg(compiled, rk.mk, rk.sk, z0)
+						: null;
+					const bldStyle = l.type === 3 ? lookupBuildingStyle(compiled, rk.sk) : null;
+					const isLabelOnly = isLine && (
+						(roadSeg != null && roadSeg.w == null && roadSeg.sw == null)
+						|| (rk.mk === 20014 && rk.sk === 2)
+						|| rk.mk === 20040
+					);
+					const mkInfo = rk.mk != null
+						? ((sm && sm.mainKey && sm.mainKey[String(rk.mk)]) || (compiled && compiled.main_key_meta && compiled.main_key_meta[String(rk.mk)]) || null)
+						: null;
 					for (const f of its) {
 						if (!f || typeof f !== "object") continue;
-						const rec = { layer: l.name, sub: l.type === 2 ? (isLine ? "line" : "poly") : cont, mainKey: rk.mk, subKey: rk.sk, resolution: res, tile: `${parsed.z}_${parsed.x}_${parsed.y}`, layer_tile: `${l.z}_${l.x}_${l.y}` };
-						if (meta.minZoom != null) rec.minZoom = meta.minZoom;
-						if (meta.maxZoom != null) rec.maxZoom = meta.maxZoom;
-						if (meta.drawOrder != null) rec.drawOrder = meta.drawOrder;
+						const baseProps = propsOf(f);
+						if (opts.dropLabelLines && isLabelOnly && !baseProps.name) continue;
+						const rec = {
+							layer: l.name,
+							sub: l.type === 2 ? (isLine ? "line" : "poly") : cont,
+							mainKey: rk.mk,
+							subKey: rk.sk,
+							key_pair: keyPair,
+							resolution: res,
+							tile: `${parsed.z}_${parsed.x}_${parsed.y}`,
+							layer_tile: `${l.z}_${l.x}_${l.y}`,
+							minZoom: meta.minZoom ?? null,
+							maxZoom: meta.maxZoom ?? null,
+							drawOrder: meta.drawOrder ?? null,
+						};
 						if (resAssumed) rec._resAssumed = true;
 						if (rk.mkSrc !== "wire" || rk.skSrc !== "wire") rec.keySrc = `${rk.mkSrc}/${rk.skSrc}`;
 						if (rk.mkSrc !== "wire") rec.mainKeyWire = g.mainKey ?? null;
 						if (rk.skSrc !== "wire") rec.subKeyWire = g.subKey ?? null;
-						if (regionClass) rec.region_class = regionClass;
-						if (sm) {
-							const mkInfo = rk.mk != null ? sm.mainKey[String(rk.mk)] : null;
-							if (mkInfo) {
-								rec.style_kind = mkInfo.kind;
-								rec.style_class = mkInfo.class;
-								if (mkInfo.conf) rec.style_conf = mkInfo.conf;
-								if (mkInfo.color) rec.style_color = mkInfo.color;
-								if (mkInfo.zoom) rec.style_zoom = `${mkInfo.zoom[0]}-${mkInfo.zoom[1]}`;
+						if (mkInfo) {
+							if (mkInfo.kind) rec.style_kind = mkInfo.kind;
+							if (mkInfo.class) rec.style_class = mkInfo.class;
+							if (mkInfo.conf) rec.style_conf = mkInfo.conf;
+							if (mkInfo.zoom) rec.style_zoom = `${mkInfo.zoom[0]}-${mkInfo.zoom[1]}`;
+						}
+						// 先合入 wire 全属性（含 name_* / uid / rank / rti / shield / bz / height_m / 未知 fN）
+						Object.assign(rec, baseProps);
+						// 再按图层补齐统一分类（render_cls / style_code）与官方编译样式
+						rec.style_code = keyPair;
+						if (l.type === 0) {
+							const pk = (sm && sm.poiKey && sm.poiKey[keyPair]) || null;
+							const cp = (compiled && compiled.poi_class && compiled.poi_class[keyPair]) || null;
+							const skFallback = rk.mk === 12024 && sm && sm.poiSubKey ? sm.poiSubKey[String(rk.sk)] : null;
+							const pc = pk || (cp ? { class: cp, conf: "高", source: "compiled" } : skFallback);
+							if (pc && pc.class) {
+								rec.poi_class = pc.class;
+								if (pc.conf) rec.poi_conf = pc.conf;
+								if (pc.source) rec.poi_source = pc.source;
 							}
-							if (l.name === "poi") {
-								const pk = sm.poiKey && sm.poiKey[`${rk.mk}|${rk.sk}`];
-								const pc = pk || (rk.mk === 12024 && sm.poiSubKey ? sm.poiSubKey[String(rk.sk)] : null);
-								if (pc) {
-									rec.poi_class = pc.class;
-									if (pc.conf) rec.poi_conf = pc.conf;
-									if (pc.source) rec.poi_source = pc.source;
+							applyPoiStyle(rec, poiSeg);
+							rec.render_cls = resolvePoiRenderClass(
+								rk.mk, rk.sk, rec.icon || null, rec.style_color || null,
+								rec.poi_class || null, rec.style_class || null, sm
+							);
+							if (rec.poi_class && rec.poi_class !== rec.render_cls) rec.sub_cls = rec.poi_class;
+							rec.category = rec.render_cls;
+						} else if (l.type === 1) {
+							const roadCls = resolveRoadRenderClass(rk.mk, rec.style_class || null);
+							const roadSub = ROAD_SUB_CLASS[rk.sk] || null;
+							rec.road_class = roadCls;
+							rec.render_cls = roadCls;
+							if (roadSub) { rec.road_sub_class = roadSub; rec.sub_cls = roadSub; }
+							rec.category = roadCls;
+							if (roadSub) rec.sub_category = roadSub;
+							applyRoadStyle(rec, roadSeg, false);
+						} else if (l.type === 2 && !isLine) {
+							rec.region_class = regionClass;
+							rec.region_grp = regionClass;
+							const rCls = resolveRegionRenderClass(rk.mk, rk.sk, meta.drawOrder, regionClass);
+							rec.render_cls = rCls;
+							const clsZh = (regSeg && regSeg.cls) || REGION_CLASS_ZH[regionClass] || "其他面";
+							rec.region_class2 = clsZh;
+							rec.category = rCls;
+							if (regSeg && regSeg.color) rec.style_color = regSeg.color;
+						} else if (isLine) {
+							rec.region_class = "line";
+							const baseRoadCls = (rk.mk != null ? ROAD_MAIN_CLASS[rk.mk] : null) || rec.style_class || null;
+							const lineCls = resolveRegionLineRenderClass(rk.mk, rk.sk, isLabelOnly, baseRoadCls);
+							rec.line_class = lineCls;
+							rec.render_cls = lineCls;
+							if (isLabelOnly) rec.label_only = true;
+							rec.category = lineCls;
+							applyRoadStyle(rec, roadSeg, isLabelOnly);
+						} else if (l.type === 3) {
+							rec.style_kind = rec.style_kind || "building";
+							rec.style_class = "建筑物";
+							rec.render_cls = resolveBuildingRenderClass(rk.sk);
+							rec.category = rec.render_cls;
+							if (bldStyle) {
+								rec.roof_color = bldStyle.rc;
+								rec.wall_color = bldStyle.wc;
+							}
+						} else if (l.type === 4) {
+							const tType = cont === "lines" ? "line" : cont === "points" ? "point" : "polygon";
+							rec.transit_type = tType;
+							rec.geom_role = tType;
+							if (cont === "lines") {
+								if (rk.mk === 20015) {
+									rec.line_code = (meta.drawOrder != null && meta.drawOrder >= 10000)
+										? meta.drawOrder - 10000
+										: rk.sk;
 								}
-							}
-							if (styleSeg) {
-								rec.style_color = styleSeg.color;
-								rec.region_class2 = styleSeg.cls;
+								rec.render_cls = resolveTransitRenderClass(cont, rk.mk, rk.sk, null, null, null, rec.style_class || null, sm);
+								rec.category = rec.render_cls;
+								rec.sub_category = rec.name || (rec.line_code != null ? `${rec.line_code}号线/线` : "轨道线");
+								applyRoadStyle(rec, roadSeg, false);
+							} else if (cont === "points") {
+								const pk = (sm && sm.poiKey && sm.poiKey[keyPair]) || null;
+								const cp = (compiled && compiled.poi_class && compiled.poi_class[keyPair]) || null;
+								const pcCls = (pk && pk.class) || cp
+									|| (rk.mk === 10005 && rk.sk === 54 ? "地铁站" : (rk.mk === 10005 && rk.sk === 41 ? "公交线路编号" : null));
+								if (pcCls) {
+									rec.poi_class = pcCls;
+									if (pk && pk.conf) rec.poi_conf = pk.conf;
+									if (pk && pk.source) rec.poi_source = pk.source;
+								}
+								applyPoiStyle(rec, poiSeg);
+								rec.render_cls = resolveTransitRenderClass(cont, rk.mk, rk.sk, rec.icon || null, rec.style_color || null, pcCls, rec.style_class || null, sm);
+								rec.category = rec.render_cls;
+							} else {
+								rec.region_class = regionClass;
+								if (regSeg && regSeg.cls) rec.region_class2 = regSeg.cls;
+								rec.render_cls = resolveTransitRenderClass(cont, rk.mk, rk.sk, null, null, null, rec.style_class || null, sm);
+								rec.category = rec.render_cls;
+								if (regSeg && regSeg.color) rec.style_color = regSeg.color;
 							}
 						}
-						Object.assign(rec, propsOf(f));
 						if ((l.type === 0 || (l.type === 4 && cont === "points")) && f.pos && f.pos.length >= 2) {
 							const { pts, sw0 } = path2GlobalInt(f.pos, l.x, l.y, l.z, res);
 							if (pts.length) recs.push({ kind: "point", point: pts[0], sw0, properties: rec });
@@ -1131,12 +1471,81 @@ function extractTileFeaturesInt(parsed, layerName) {
 	return recs;
 }
 
-function emitGeoJsonFeature(rec) {
+function setIfVal(out, key, val) {
+	if (val !== undefined && val !== null && val !== "") out[key] = val;
+}
+function formatExportProperties(p, rawAttrs = false) {
+	if (!p) return {};
+	const out = {};
+	const layer = p.layer;
+	const isRegLine = layer === "region" && p.sub === "line";
+	setIfVal(out, "render_cls", p.render_cls);
+	setIfVal(out, "style_code", p.style_code || p.key_pair);
+
+	if (layer === "poi") {
+		setIfVal(out, "name", p.name);
+		if (p.sub_cls && p.sub_cls !== p.render_cls) setIfVal(out, "sub_cls", p.sub_cls);
+		setIfVal(out, "icon", p.icon);
+		setIfVal(out, "color", p.style_color);
+		setIfVal(out, "font_size", p.font_size);
+		setIfVal(out, "rti", p.rti);
+		if (p.name_en && p.name_en !== p.name) setIfVal(out, "name_en", p.name_en);
+	} else if (layer === "road") {
+		setIfVal(out, "name", p.name);
+		setIfVal(out, "sub_cls", p.sub_cls || p.road_sub_class);
+		setIfVal(out, "shield", p.shield);
+		setIfVal(out, "color", p.style_color);
+		setIfVal(out, "stroke", p.stroke_color);
+		setIfVal(out, "line_w", p.line_w);
+		if (p.name_en && p.name_en !== p.name) setIfVal(out, "name_en", p.name_en);
+	} else if (layer === "region" && !isRegLine) {
+		setIfVal(out, "region_grp", p.region_grp || p.region_class);
+		setIfVal(out, "name", p.name);
+		setIfVal(out, "color", p.style_color);
+		setIfVal(out, "draw_order", p.drawOrder);
+	} else if (isRegLine) {
+		setIfVal(out, "name", p.name);
+		if (p.label_only) out.label_only = true;
+		if (!p.label_only) {
+			setIfVal(out, "color", p.style_color);
+			setIfVal(out, "line_w", p.line_w);
+		}
+		setIfVal(out, "font_color", p.font_color);
+	} else if (layer === "building") {
+		setIfVal(out, "height_m", p.height_m);
+		setIfVal(out, "name", p.name);
+		setIfVal(out, "bz", p.bz);
+		setIfVal(out, "roof_color", p.roof_color);
+		setIfVal(out, "wall_color", p.wall_color);
+	} else if (layer === "transit") {
+		setIfVal(out, "name", p.name);
+		setIfVal(out, "geom_role", p.geom_role || p.transit_type);
+		setIfVal(out, "line_code", p.line_code);
+		setIfVal(out, "icon", p.icon);
+		setIfVal(out, "color", p.style_color);
+		setIfVal(out, "line_w", p.line_w);
+		setIfVal(out, "rti", p.rti);
+	} else {
+		setIfVal(out, "name", p.name);
+	}
+
+	if (rawAttrs) {
+		for (const [k, v] of Object.entries(p)) {
+			if (k in out) continue;
+			if (k === "category" || k === "sub_category" || k === "key_pair") continue;
+			if (v !== undefined) out[k] = v;
+		}
+	}
+	return out;
+}
+
+function emitGeoJsonFeature(rec, rawAttrs = false) {
+	const properties = formatExportProperties(rec.properties, rawAttrs);
 	if (rec.kind === "point") {
-		return { type: "Feature", properties: rec.properties, geometry: { type: "Point", coordinates: globalIntToWgs84(rec.point, rec.sw0) } };
+		return { type: "Feature", properties, geometry: { type: "Point", coordinates: globalIntToWgs84(rec.point, rec.sw0) } };
 	}
 	if (rec.kind === "line") {
-		return { type: "Feature", properties: rec.properties, geometry: { type: "LineString", coordinates: rec.line.map((p) => globalIntToWgs84(p, rec.sw0)) } };
+		return { type: "Feature", properties, geometry: { type: "LineString", coordinates: rec.line.map((p) => globalIntToWgs84(p, rec.sw0)) } };
 	}
 	const wgsPolys = normalizeWgsPolygons(
 		rec.polys.map((poly) => poly.map((r) => r.map((p) => globalIntToWgs84(p, rec.sw0))))
@@ -1144,7 +1553,7 @@ function emitGeoJsonFeature(rec) {
 	if (!wgsPolys.length) return null;
 	return {
 		type: "Feature",
-		properties: rec.properties,
+		properties,
 		geometry: wgsPolys.length > 1
 			? { type: "MultiPolygon", coordinates: wgsPolys }
 			: { type: "Polygon", coordinates: wgsPolys[0] },
@@ -1152,30 +1561,71 @@ function emitGeoJsonFeature(rec) {
 }
 
 // 兼容导出：从单个 parsed tile 直接提取 WGS-84 GeoJSON features（已做整数域清洗与孔洞嵌套）
-export function layerFeatures(parsed, layerName) {
-	return extractTileFeaturesInt(parsed, layerName).map(emitGeoJsonFeature).filter(Boolean);
+export function layerFeatures(parsed, layerName, opts = {}) {
+	const rawAttrs = !!opts?.rawAttrs;
+	return extractTileFeaturesInt(parsed, layerName, opts).map((r) => emitGeoJsonFeature(r, rawAttrs)).filter(Boolean);
 }
 
-// ---- 全局整数域拓扑步骤：(R, N) 规范去重 / 建筑接缝缝合 / 近重复建筑去重 / region 多LOD去重与接缝缝合 / 重叠审计 ----
+// ---- 全局整数域拓扑步骤：(R, N) 规范去重（线要素智能合并双变体路名/盾牌） / 建筑接缝缝合 / 近重复建筑去重 / region 多LOD去重与接缝缝合 / 重叠审计 ----
+const LINE_MERGE_KEYS = ["name", "name_zh", "name_loc", "name_en", "name_multi", "name_lang", "name_f4", "shield", "shieldType", "uid", "rank"];
 function dedupIntFeatures(recs) {
 	const seen = new Set(), uniq = [];
+	const lineByGeom = new Map();
 	let dedup = 0;
 	for (const rec of recs) {
 		const p = rec.properties;
-		let k;
 		if (rec.kind === "point") {
-			k = `P|${p.layer}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.rti ?? ""}|${p.name ?? ""}|${rec.point[0]},${rec.point[1]}`;
+			const k = `P|${p.layer}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.rti ?? ""}|${p.name ?? ""}|${rec.point[0]},${rec.point[1]}`;
+			if (seen.has(k)) { dedup++; continue; }
+			seen.add(k);
+			uniq.push(rec);
 		} else if (rec.kind === "line") {
 			const fwd = rec.line.map((pt) => `${pt[0]},${pt[1]}`).join(";");
 			const rev = rec.line.slice().reverse().map((pt) => `${pt[0]},${pt[1]}`).join(";");
-			k = `L|${p.layer}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.name ?? ""}|${fwd < rev ? fwd : rev}`;
+			const gk = `L|${p.layer}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${fwd < rev ? fwd : rev}`;
+			const nm = p.name || "";
+			const sh = p.shield || "";
+			const existingList = lineByGeom.get(gk);
+			if (!existingList) {
+				lineByGeom.set(gk, [rec]);
+				uniq.push(rec);
+				continue;
+			}
+			const exact = existingList.find((e) => (e.properties.name || "") === nm && (e.properties.shield || "") === sh);
+			if (exact) {
+				for (const mk of LINE_MERGE_KEYS) {
+					if ((exact.properties[mk] == null || exact.properties[mk] === "") && p[mk] != null && p[mk] !== "") {
+						exact.properties[mk] = p[mk];
+					}
+				}
+				dedup++;
+				continue;
+			}
+			// 双变体合并：把带名/盾牌的线与同几何无名线合并，保留更丰富属性
+			const mergeTarget = (!nm && !sh)
+				? existingList[0]
+				: existingList.find((e) => !(e.properties.name || "") && !(e.properties.shield || ""));
+			if (mergeTarget) {
+				const tp = mergeTarget.properties;
+				for (const mk of LINE_MERGE_KEYS) {
+					if ((tp[mk] == null || tp[mk] === "") && p[mk] != null && p[mk] !== "") {
+						tp[mk] = p[mk];
+					}
+				}
+				if (tp.sub_category == null && p.sub_category != null) tp.sub_category = p.sub_category;
+				dedup++;
+				continue;
+			}
+			// 两条具有不同非空路名/盾牌：保留双名段
+			existingList.push(rec);
+			uniq.push(rec);
 		} else {
 			const gk = rec.polys.map((poly) => canonicalPolyKey(poly, GEOM_EPS, 1)).filter(Boolean).sort().join("#");
-			k = `A|${p.layer}|${p.region_class ?? ""}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.height_m ?? ""}|${p.bz ?? ""}|${gk}`;
+			const k = `A|${p.layer}|${p.region_class ?? ""}|${p.mainKey ?? ""}|${p.subKey ?? ""}|${p.height_m ?? ""}|${p.bz ?? ""}|${gk}`;
+			if (seen.has(k)) { dedup++; continue; }
+			seen.add(k);
+			uniq.push(rec);
 		}
-		if (seen.has(k)) { dedup++; continue; }
-		seen.add(k);
-		uniq.push(rec);
 	}
 	return { features: uniq, dedup };
 }
@@ -1493,13 +1943,29 @@ async function fetchTiles(tiles, z, variant, key, delay, overseaRef) {
 		}
 		if (!urls) { console.error(" auth 失败跳过一批"); continue; }
 		for (const u of urls) {
-			try {
-				const r = await fetch(u, { headers: { Referer: REF, "User-Agent": UA } });
-				if (!r.ok) throw new Error("HTTP " + r.status);
-				const arr = new Uint8Array(await r.arrayBuffer());
-				const m = /\/pbf\/\d+\/(\d+)_(\d+)_(\d+)/.exec(u);
-				out.push({ tag: m ? `${m[3]}_${m[1]}_${m[2]}` : `z${z}_?`, buf: Buffer.from(arr) });
-			} catch (e) { console.error(" tile 失败:", e.message); }
+			let fetched = null;
+			let lastErr = null;
+			for (let attempt = 0; attempt < 3; attempt++) {
+				try {
+					const r = await fetch(u, { headers: { Referer: REF, "User-Agent": UA } });
+					if (!r.ok) {
+						lastErr = new Error("HTTP " + r.status);
+						if (r.status >= 500 || r.status === 429) {
+							if (attempt < 2) { await sleep(300 * (attempt + 1)); continue; }
+						}
+						break;
+					}
+					const arr = new Uint8Array(await r.arrayBuffer());
+					const m = /\/pbf\/\d+\/(\d+)_(\d+)_(\d+)/.exec(u);
+					fetched = { tag: m ? `${m[3]}_${m[1]}_${m[2]}` : `z${z}_?`, buf: Buffer.from(arr) };
+					break;
+				} catch (e) {
+					lastErr = e;
+					if (attempt < 2) await sleep(300 * (attempt + 1));
+				}
+			}
+			if (fetched) out.push(fetched);
+			else console.error(" tile 失败:", lastErr ? lastErr.message : "unknown");
 			await sleep(Math.max(300, delay));
 		}
 		console.log(` ${Math.min(i + 8, tiles.length)}/${tiles.length} tiles (type=${variant})`);
@@ -1513,7 +1979,7 @@ function parseArgs() {
 	const a = process.argv.slice(2), o = { zoom: 14, key: KEY_DEFAULT, delay: 400, layers: "all", outdir: "./out" };
 	for (let i = 0; i < a.length; i += 2) {
 		const k = a[i].replace(/^--/, "");
-		if (k === "selftest" || k === "bygeom" || k === "clip") { o[k] = true; i--; continue; }
+		if (k === "selftest" || k === "bygeom" || k === "clip" || k === "drop-label-lines" || k === "raw-attrs") { o[k] = true; i--; continue; }
 		o[k] = a[i + 1];
 	}
 	if (o.center && !o.bbox) {
@@ -1523,11 +1989,23 @@ function parseArgs() {
 	}
 	return o;
 }
+function computeFieldCoverage(features) {
+	const cov = {};
+	for (const f of features) {
+		for (const [k, v] of Object.entries(f.properties || {})) {
+			if (v !== null && v !== undefined && v !== "") cov[k] = (cov[k] || 0) + 1;
+		}
+	}
+	return cov;
+}
 async function main() {
 	const o = parseArgs();
 	if (o.selftest) return selftest();
 	const z = Number(o.zoom);
-	if (![12, 14].includes(z)) { console.error("zoom 仅支持 12/14（实测 z16 返回空壳瓦片，数据实际只在这两级）"); process.exit(1); }
+	if (!VALID_ZOOMS.includes(z)) {
+		console.error(`zoom 仅支持 ${VALID_ZOOMS.join("/") }（实测仅此 6 个离散级别供数，其他级别返回空壳）`);
+		process.exit(1);
+	}
 	if (!o.bbox) { console.error("缺少 --bbox/--center"); process.exit(1); }
 	const VALID = ["poi", "road", "region", "building", "transit", ...REGION_CLASSES.map((c) => "region_" + c)];
 	let want = o.layers === "all" ? ["poi", "road", "region", "building", "transit"] : o.layers.split(",").map((s) => s.trim());
@@ -1538,10 +2016,10 @@ async function main() {
 		want = want.filter((w) => w !== "region").concat(REGION_CLASSES.map((c) => "region_" + c));
 	}
 	if (!want.length) want = ["poi"];
-	// 数据变体: type=1含road/region/building(+transit), type=2含poi(+transit)；按需抓取
-	const variants = new Set();
-	if (want.some((w) => w === "poi")) variants.add(2);
-	if (want.some((w) => w !== "poi")) variants.add(1);
+	// 数据变体: type=2 含 poi + 带名 road/transit（优先抓取）；type=1 含 region/building + road/transit 几何
+	const variants = [];
+	if (want.some((w) => w === "poi" || w === "road" || w === "transit")) variants.push(2);
+	if (want.some((w) => w !== "poi")) variants.push(1);
 	// bbox(WGS84) -> GCJ02 角点 -> 瓦片列表（等距纬度行 y）
 	const [wLng, wLat, eLng, eLat] = o.bbox.split(",").map(Number);
 	if (o.clip && (![wLng, wLat, eLng, eLat].every(Number.isFinite) || wLng >= eLng || wLat >= eLat)) {
@@ -1554,13 +2032,15 @@ async function main() {
 	const y0 = Math.min(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[1])), y1 = Math.max(...cs.map((c) => lngLatToXyz(c[0], c[1], z)[1]));
 	const tiles = [];
 	for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) tiles.push([x, y]);
-	console.log(`bbox(WGS84) ${o.bbox} z=${z} 瓦片 x:${x0}-${x1} y:${y0}-${y1} 共 ${tiles.length} 块, 变体 type=${[...variants].join(",")}`);
+	console.log(`bbox(WGS84) ${o.bbox} z=${z} 瓦片 x:${x0}-${x1} y:${y0}-${y1} 共 ${tiles.length} 块, 变体 type=${variants.join(",")}${o["drop-label-lines"] ? ", drop-label-lines=1" : ""}`);
 	fs.mkdirSync(o.outdir, { recursive: true });
 	// 阶段 1：全量抓取 + 解码到全局精确整数格网 (R, N)（不做浮点纠偏、不做裁剪）
 	const overseaRef = { v: "0" };
 	const rawInt = {};
 	for (const w of want) rawInt[w] = [];
-	const runInfo = { input: o.bbox, zoom: z, layers: want, variants: [...variants], ...(o.clip ? { clip: true } : {}), tiles: [], failures: [] };
+	const rawAttrs = !!o["raw-attrs"];
+	const extractOpts = { dropLabelLines: !!o["drop-label-lines"] };
+	const runInfo = { input: o.bbox, zoom: z, layers: want, variants, ...(o.clip ? { clip: true } : {}), ...(o["drop-label-lines"] ? { dropLabelLines: true } : {}), ...(rawAttrs ? { rawAttrs: true } : {}), tiles: [], failures: [] };
 	for (const v of variants) {
 		for (const t of await fetchTiles(tiles, z, v, o.key, Number(o.delay), overseaRef)) {
 			runInfo.tiles.push({ tag: t.tag, variant: v, bytes: t.buf.length });
@@ -1569,7 +2049,7 @@ async function main() {
 			try { parsed = parseTile(t.buf); } catch (e) { runInfo.failures.push({ tag: t.tag, variant: v, reason: String(e.message).slice(0, 100) }); continue; }
 			for (const w of want) {
 				try {
-					rawInt[w].push(...extractTileFeaturesInt(parsed, w));
+					rawInt[w].push(...extractTileFeaturesInt(parsed, w, extractOpts));
 				} catch (e) { runInfo.failures.push({ tag: t.tag, variant: v, layer: w, reason: String(e.message).slice(0, 100) }); }
 			}
 		}
@@ -1608,7 +2088,7 @@ async function main() {
 			topoReview = au.review;
 			topoOverlap = au.overlap;
 		}
-		let features = cur.map(emitGeoJsonFeature).filter(Boolean);
+		let features = cur.map((r) => emitGeoJsonFeature(r, rawAttrs)).filter(Boolean);
 		if (clipBbox) features = features.map((f) => clipFeatureToBbox(f, clipBbox)).filter(Boolean);
 		gj[w] = features;
 		mergeStats.layers[w] = {
@@ -1622,6 +2102,7 @@ async function main() {
 			topo_review: topoReview,
 			topo_overlap: topoOverlap,
 			out: features.length,
+			field_coverage: computeFieldCoverage(features),
 		};
 	}
 	for (const [w, arr] of Object.entries(gj)) {
@@ -1630,17 +2111,21 @@ async function main() {
 		fs.writeFileSync(path.join(o.outdir, `${w}.geojson`), JSON.stringify({ type: "FeatureCollection", crs: CRS84, features: arr }, null, 1));
 		console.log(`${w}: ${arr.length} 要素 (in ${st.in} / 去重 ${st.dedup}${st.lod_dedup ? ` / LOD消重 ${st.lod_dedup}` : ""}${st.near_dedup ? ` / 近重复 ${st.near_dedup}` : ""}${st.seam_union ? ` / 接缝Union ${st.seam_union}` : ""}${st.fallback ? ` / 回退 ${st.fallback}` : ""}${st.topo_review ? ` / 同层重叠打标 ${st.topo_review}` : ""}${st.topo_overlap ? ` / 异层叠置 ${st.topo_overlap}` : ""}) -> ${path.join(o.outdir, w + ".geojson")}`);
 	}
-	// --bygeom: 按几何类型合并输出（点/线/面各一文件，属性全保留 + _layer 标明来源层），
-	// 供 QGIS/ArcGIS Pro 一次配好分类符号后跨地区复用（按 _layer、subKeyName、region_class、mainKey 分渠道/分类设样式）。
+	// --bygeom: 按几何类型合并输出（点/线/面各一文件），首列置 _layer/render_cls/style_code/layer_style，
+	// 供 QGIS/ArcGIS Pro 一次配好唯一值分类符号后跨地区复用。
 	if (o.bygeom) {
 		const buckets = { Point: [], LineString: [], Polygon: [] };
 		const put = (arr, w) => {
 			for (const f of arr) {
 				const g = f.geometry.type;
-				// 统一分类键：layer_subkey=层码:subKey（缺席留空）。
-				// line 另加 layer_mainkey_subkey=层_主码_子码（道路靠它区分，缺席留空；仅line有，polygon/point不动）。
-				const props = { ...f.properties, _layer: w, layer_subkey: `${w}:${f.properties.subKey ?? ""}` };
-				if (g === "LineString" || g === "MultiLineString") props.layer_mainkey_subkey = `${w}_${f.properties.mainKey ?? ""}_${f.properties.subKey ?? ""}`;
+				const styleCode = f.properties.style_code || "";
+				const props = {
+					_layer: w,
+					render_cls: f.properties.render_cls || "",
+					style_code: styleCode,
+					layer_style: `${w}:${styleCode}`,
+					...f.properties,
+				};
 				if (g === "Point" || g === "MultiPoint") buckets.Point.push({ ...f, properties: props });
 				else if (g === "LineString" || g === "MultiLineString") buckets.LineString.push({ ...f, properties: props });
 				else if (g === "Polygon" || g === "MultiPolygon") buckets.Polygon.push({ ...f, properties: props });
@@ -1822,6 +2307,131 @@ function selftest() {
 			[[[100, 100], [200, 100], [200, 200], [100, 200], [100, 100]]],
 		]);
 		ok(uP.length === 2 && uP.every((p) => isRingSimple(p[0])), "捏合点 Union 拆成2个简单面");
+	}
+	// 14. 全量属性、编译样式、label_only 防黑线、双变体合并与名称回退
+	{
+		ok(VALID_ZOOMS.join(",") === "3,6,8,10,12,14", "VALID_ZOOMS 覆盖 6 个有效供数级别");
+		const mp = propsOf({ nameMulti: [{ name: "Multi名", lang: "mul" }], nameEng: [{ name: "EngName", lang: "en" }] });
+		ok(mp.name === "Multi名" && mp.name_multi === "Multi名" && mp.name_en === "EngName", "名称回退 nameMulti->nameEng 且扁平化");
+		const ep = propsOf({ nameEng: [{ name: "OnlyEng", lang: "en" }] });
+		ok(ep.name === "OnlyEng" && ep.name_en === "OnlyEng", "名称回退 nameEng");
+		const fakeParsed = {
+			z: 14, x: 13720, y: 5349,
+			layers: [
+				{
+					type: 0, name: "poi", z: 15, x: 27440, y: 10699,
+					load: {
+						points: [{
+							mainKey: 10001, subKey: 24, resolution: 12,
+							items: [{ minZoom: 14, maxZoom: 20, points: [{ pos: [1983, 948], rti: "BS01", nameLoc: [{ name: "人民广场站", lang: "zh-Hans", f4: [6, 12] }] }] }],
+						}],
+					},
+				},
+				{
+					type: 1, name: "road", z: 15, x: 27440, y: 10699,
+					load: {
+						roadLines: [{
+							mainKey: 20001, subKey: 1, resolution: 12,
+							items: [{ minZoom: 6, maxZoom: 20, roadLines: [{ line: [100, 100, 10, 0], shield: "G6", shieldType: 1, nameZh: [{ name: "京藏高速", lang: "zh" }] }] }],
+						}],
+					},
+				},
+				{
+					type: 2, name: "region", z: 15, x: 27440, y: 10699,
+					load: {
+						polygons: [{
+							mainKey: 30001, subKey: 2, resolution: 12,
+							items: [{ minZoom: 6, maxZoom: 20, drawOrder: 63, polygons: [{ polygon: [100, 100, 50, 0, 0, 50, -50, 0, 0, -50] }] }],
+						}],
+						lines: [
+							{
+								mainKey: 20014, subKey: 2, resolution: 12,
+								items: [{ minZoom: 9, maxZoom: 15, lineFeatures: [{ line: [10, 10, 20, 0], nameLoc: [{ name: "黄河", lang: "zh" }] }] }],
+							},
+							{
+								mainKey: 20014, subKey: 2, resolution: 12,
+								items: [{ minZoom: 9, maxZoom: 15, lineFeatures: [{ line: [30, 30, 20, 0] }] }],
+							},
+						],
+					},
+				},
+				{
+					type: 3, name: "building", z: 15, x: 27440, y: 10699,
+					load: {
+						buildings: [{
+							subKey: 11, resolution: 18,
+							items: [{ minZoom: 15, maxZoom: 20, shapeFeatures: [{ polygon: [100, 100, 50, 0, 0, 50, -50, 0, 0, -50], mainBuildingHeight: 32, bz: "B999" }] }],
+						}],
+					},
+				},
+				{
+					type: 4, name: "transit", z: 15, x: 27440, y: 10699,
+					load: {
+						lines: [{
+							mainKey: 20015, subKey: 3, resolution: 12,
+							items: [{ minZoom: 12, maxZoom: 18, drawOrder: 10010, lineFeatures: [{ line: [10, 10, 30, 0], nameLoc: [{ name: "10号线", lang: "zh" }] }] }],
+						}],
+						points: [{
+							mainKey: 10005, subKey: 54, resolution: 12,
+							items: [{ minZoom: 12, maxZoom: 20, points: [{ pos: [500, 500], rti: "BT01", nameLoc: [{ name: "豫园", lang: "zh" }] }] }],
+						}],
+					},
+				},
+			],
+		};
+		const poiF = layerFeatures(fakeParsed, "poi")[0]?.properties;
+		const poiRaw = layerFeatures(fakeParsed, "poi", { rawAttrs: true })[0]?.properties;
+		ok(poiF && Object.keys(poiF)[0] === "render_cls" && Object.keys(poiF)[1] === "style_code"
+			&& poiF.render_cls === "公交站点" && poiF.style_code === "10001|24" && poiF.icon === "i_64_4"
+			&& poiF.tile === undefined && poiF.layer_tile === undefined && poiF.resolution === undefined && poiF.keySrc === undefined && poiF.mainKeyWire === undefined && poiF.style_conf === undefined && poiF.style_zoom === undefined,
+			`POI 默认精简属性 (keys=${Object.keys(poiF || {}).join(",")}, cls=${poiF?.render_cls})`);
+		ok(poiRaw && poiRaw.mainKey === 10001 && poiRaw.subKey === 24 && poiRaw.tile === "14_13720_5349" && poiRaw.layer_tile === "15_27440_10699" && poiRaw.name_f4 === "6,12",
+			`POI --raw-attrs 保留调试与 wire 字段 (f4=${poiRaw?.name_f4}, tile=${poiRaw?.tile})`);
+		const smTest = styleMap();
+		ok(resolvePoiRenderClass(12024, 9999, "i_1_1", "#3D3D3D", null, "通用 POI（兜底组，subKey=图标/类目 id）", smTest) === "学校/教育",
+			"POI 未标注图标 i_1_1 映射为 学校/教育（非兜底组文案）");
+		ok(resolvePoiRenderClass(12024, 9998, "i_26_99", "#3D3D3D", null, "通用 POI（兜底组，subKey=图标/类目 id）", smTest) === "图标:i_26_99",
+			"POI 罕见未映射图标回退 图标:i_26_99");
+		const roadF = layerFeatures(fakeParsed, "road")[0]?.properties;
+		ok(roadF && Object.keys(roadF)[0] === "render_cls" && Object.keys(roadF)[1] === "style_code"
+			&& roadF.render_cls === "高速路" && roadF.style_code === "20001|1" && roadF.shield === "G6" && roadF.line_w === 8 && roadF.stroke === "#F09C3C"
+			&& roadF.tile === undefined,
+			`Road 精简属性 (keys=${Object.keys(roadF || {}).join(",")}, cls=${roadF?.render_cls}, w=${roadF?.line_w})`);
+		const regF = layerFeatures(fakeParsed, "region_water")[0]?.properties;
+		ok(regF && Object.keys(regF)[0] === "render_cls" && Object.keys(regF)[1] === "style_code"
+			&& regF.render_cls === "水面" && regF.style_code === "30001|2" && regF.region_grp === "water" && regF.color === "#B2CEFE",
+			`Region 精简属性 (keys=${Object.keys(regF || {}).join(",")}, cls=${regF?.render_cls})`);
+		ok(resolveRegionRenderClass(30002, 11, 20, "parcel") === "商业/综合体地块"
+			&& resolveRegionRenderClass(30002, 8, 20, "parcel") === "医疗/卫生地块"
+			&& resolveRegionRenderClass(30002, 3, 20, "parcel") === "科教/公共机构地块"
+			&& resolveRegionRenderClass(30002, 4, 20, "parcel") === "常规街区地块",
+			"Region 地块子类细分（商业/医疗/科教/常规街区）");
+		const rlAll = layerFeatures(fakeParsed, "region_line");
+		const rlDrop = layerFeatures(fakeParsed, "region_line", { dropLabelLines: true });
+		const yr = rlAll.find((r) => r.properties.name === "黄河")?.properties;
+		ok(rlAll.length === 2 && rlDrop.length === 1 && yr
+			&& yr.render_cls === "宽河注记线(无实线)" && yr.style_code === "20014|2"
+			&& yr.label_only === true && yr.color === undefined && yr.stroke === undefined && yr.font_color === "#2E68C1",
+			`region_line 20014|2 label_only 防黑线 (all=${rlAll.length}, drop=${rlDrop.length}, cls=${yr?.render_cls}, color=${yr?.color})`);
+		const bldF = layerFeatures(fakeParsed, "building")[0]?.properties;
+		ok(bldF && Object.keys(bldF)[0] === "render_cls" && Object.keys(bldF)[1] === "style_code"
+			&& bldF.render_cls === "公共/科教建筑" && bldF.style_code === "55001|11"
+			&& bldF.height_m === 32 && bldF.bz === "B999" && bldF.roof_color === "#E4F0F5" && bldF.wall_color === "#E4F0F5",
+			`Building 精简属性 (keys=${Object.keys(bldF || {}).join(",")}, cls=${bldF?.render_cls}, h=${bldF?.height_m})`);
+		const trs = layerFeatures(fakeParsed, "transit");
+		const trLine = trs.find((r) => r.geometry.type === "LineString")?.properties;
+		const trPt = trs.find((r) => r.geometry.type === "Point")?.properties;
+		ok(trLine && trLine.render_cls === "轨道交通线" && trLine.geom_role === "line" && trLine.line_code === 10,
+			`Transit 线精简属性 (cls=${trLine?.render_cls}, code=${trLine?.line_code})`);
+		ok(trPt && trPt.render_cls === "地铁站" && trPt.geom_role === "point",
+			`Transit 点精简属性 (cls=${trPt?.render_cls})`);
+		// 双变体线去重合并：type=2 有名+盾牌 与 type=1 无名同几何合并成 1 条
+		const dRes = dedupIntFeatures([
+			{ kind: "line", line: [[0, 0], [10, 0]], properties: { layer: "road", mainKey: 20001, subKey: 1, name: "", shield: "" } },
+			{ kind: "line", line: [[10, 0], [0, 0]], properties: { layer: "road", mainKey: 20001, subKey: 1, name: "京藏高速", name_zh: "京藏高速", shield: "G6", shieldType: 1 } },
+		]);
+		ok(dRes.features.length === 1 && dRes.dedup === 1 && dRes.features[0].properties.name === "京藏高速" && dRes.features[0].properties.shield === "G6",
+			`双变体线去重合并保留路名与盾牌 (n=${dRes.features.length}, name=${dRes.features[0]?.properties?.name})`);
 	}
 	console.log(`selftest: ${pass} 过 / ${fail} 不过`);
 	if (fail) process.exit(1);

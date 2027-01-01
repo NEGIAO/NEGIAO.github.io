@@ -33,26 +33,34 @@
 ## 1. 最终程序用法（范围＋图层选项→干净 GeoJSON）
 
 ```bash
-# 五层全量（自动请求 type=2 与 type=1 两个数据变体）
+# 五层全量（自动请求 type=2 与 type=1 两个数据变体，并合并 road/transit 名称到几何）
 node amap_vector_fetch.mjs --bbox 121.4700,31.2280,121.4730,31.2310 --zoom 14 \
-  --layers all --outdir ./out
+  --layers all --clip --outdir ./out
 
 # 只取建筑（会自动切到 type=1 变体）
 node amap_vector_fetch.mjs --bbox 121.4700,31.2280,121.4730,31.2310 --zoom 14 --layers building --outdir ./out
 
+# 取任意有效数据级别（3 / 6 / 8 / 10 / 12 / 14），并可选剔除无名宽河/山脉注记中心线
+node amap_vector_fetch.mjs --center 114.06,34.97 --delta 0.04 --zoom 12 --layers region_line,road --drop-label-lines --outdir ./out
+
+# 默认输出精简 GIS 属性表（首两列为 render_cls / style_code）；如需逆向调试/wire 全字段可加 --raw-attrs
+node amap_vector_fetch.mjs --bbox 121.4700,31.2280,121.4760,31.2325 --zoom 14 --layers all --clip --raw-attrs --outdir ./out
+
 # 中心点+半径式快捷参数（--delta 默认 0.004）
 node amap_vector_fetch.mjs --center 121.4707,31.2287 --delta 0.006 --zoom 14 --layers poi,road --outdir ./out
 
-# 自检（坐标/编解码/全局整数域拓扑/多环裁剪 46 项不变量，不过不发版）
+# 自检（坐标/编解码/全局整数域拓扑/多环裁剪/渲染分类与防黑线不变量，61 项全过）
 node amap_vector_fetch.mjs --selftest
 ```
 
-参数：`--bbox`（WGS84）/`--center`+`--delta` 二选一；`--zoom` 仅 12/14（数据只存在于这两级）；
+参数：`--bbox`（WGS84）/`--center`+`--delta` 二选一；`--zoom` 支持全部 **6 个真实供数级别 `3 / 6 / 8 / 10 / 12 / 14`**（默认 `14`）；
 `--layers` 逗号分隔子集或 all；`region` 会自动展开为 8 个子类文件
-（`region_water/green/parcel/harbor/airport/top/other/line`，原 `region_builtup` 已并入 `region_green`），也可单取如 `--layers region_water`；`--clip` 可选（按输入 WGS-84 bbox 执行安全多环半平面 + 孔洞差集裁剪，消除凹多边形零宽桥自相交）；`--key` 自带高德 key；`--delay` 请求间隔（默认 400ms）；
+（`region_water/green/parcel/harbor/airport/top/other/line`，原 `region_builtup` 已并入 `region_green`），也可单取如 `--layers region_water`；`--clip` 可选（按输入 WGS-84 bbox 执行安全多环半平面 + 孔洞差集裁剪，消除凹多边形零宽桥自相交）；`--drop-label-lines` 可选（跳过无名 `label_only` 宽河/山脉注记中心线）；`--raw-attrs` 可选（在默认精简 GIS 列后追加完整 wire/拓扑/多语言调试字段）；`--key` 自带高德 key；`--delay` 请求间隔（默认 400ms）；
 `--max-tiles` 防呆上限（默认 200）。bbox 角点会先 WGS84→GCJ02 再算瓦片号（瓦片编号在 GCJ02 空间）。
 
-输出：`{outdir}/` 下按层各一个 `<layer>.geojson`（标准 CRS84 / RFC 7946 绕向，经全局整数域拓扑清洗后输出）+ `merge_stats.json`（分层 in/dedup/lod_dedup/near_dedup/seam_union/fallback/sanitized/topo_review/topo_overlap/out）+ `run_info.json`
+属性字典与官方编译样式：脚本自动加载同目录的 `amap_style_class_map.json`（含 **82 条实测 `iconClass` 图标→渲染分类映射** 与 `poiKey` / `regionSub` 语义表）与 `amap_style_compiled.json`（2.0.2.45 紧凑样式查表，含 552 枚雪碧图图标键名、配色、线宽、字号与建筑屋顶/墙体色），缺任一文件时自动优雅降级。
+
+输出：`{outdir}/` 下按层各一个 `<layer>.geojson`（标准 CRS84 / RFC 7946 绕向，**每层首两列统一为 `render_cls`（矢量瓦片渲染分类，可直接唯一值符号化）和 `style_code`（`mainKey|subKey` 精确样式码）**，默认仅保留 5–9 列干净扁平的 GIS 常用字段）+ `merge_stats.json`（分层计数 + `field_coverage` 逐字段非空覆盖率）+ `run_info.json`
 （瓦片清单、变体、失败原因）。单个瓦片实测（type=1+type=2 各一块）：
 building 945 / poi 6197 / road 1878 / region 拆 8 类 / transit 51 要素（2026-12 启用接缝缝合后人民广场单瓦 building 947→914，region_water 13→8）。
 
@@ -63,15 +71,11 @@ node amap_vector_fetch.mjs --bbox ... --zoom 14 --layers all --outdir ./out --by
 ```
 
 只出三个文件：`point.geojson` / `line.geojson` / `polygon.geojson`（不再按层分文件）。
-统一分类键 **`layer_subkey` = 层码:subKey**（三文件都有；subKey 缺席留空，如 `road:`），
-另有 `_layer` 冗余列；**仅 line 另加 `layer_mainkey_subkey` = 层_主码_子码**
-（如 `road_20009_3`，缺席留空；道路靠它区分，polygon/point 不加此列、不改动）。
-注意：`nameLoc` 等 `{name,lang}` 语言名对象保持原样输出（QGIS 可读；如需转 shp 再导出，
-请先压平嵌套对象，shp 不支持 QVariantMap）。
-QGIS 里对三个文件分别做唯一值分类即可跨地区复用符号：
-面按 `layer_subkey` 分建筑（`building:*`）/绿地/地块/水体（`region_water:2`…）等大类再细分；
-线按 `layer_mainkey_subkey`（`road_20009_3`、`region_line_20017_`（体育用地）…）分；
-点按 `poi:<码>` 分（码表见 `poi_subkey_names.mjs`，`subKeyName` 列已有中文类名）。
+首列统一放置 **`_layer`**、**`render_cls`**、**`style_code`**（`mainKey|subKey`）与 **`layer_style`**（`层码:mainKey|subKey`），其后紧跟各层精简业务字段，无多余调试键。
+QGIS / ArcGIS Pro 里对三个文件直接按 **`render_cls`**（或跨层 **`layer_style`**）做唯一值分类即可跨地区复用符号：
+面按 `render_cls`（区分水面/绿地/常规街区/商业综合体/科教机构/医疗卫生/常规建筑/公共建筑等）设色；
+线按 `render_cls`（可配合 `label_only != true` 过滤宽河/山脉注记线）分等级符号；
+点按 `render_cls`（已按高德雪碧图图标 `iconClass` 归类，无“兜底组/未分类”脏桶）或 `icon` 配图例。
 
 ## 2. 请求链与容器结构（全层共用）
 
@@ -90,7 +94,7 @@ QGIS 里对三个文件分别做唯一值分类即可跨地区复用符号：
 | 2 | poi_region_road_transit | transit, road, region, **poi** | 有 POI，道路带名称 |
 | 1 | building_region_road_transit | transit, road, region, **building** | 有建筑，道路大多无名 |
 
-即：**POI 与建筑不在同一变体里**，想要全量必须两个 type 都请求（最终程序已自动）。
+即：**POI 与建筑不在同一变体里，且道路/轨道名称仅在 `type=2` 中完整提供**；`amap_vector_fetch.mjs` 会对 `poi` 拉 `type=2`、对 `road`/`transit` 同时拉 **`type=2`（先）+ `type=1`（后）** 并按几何合并补齐名称与盾牌，对 `region`/`building` 拉 `type=1`。
 
 ### 2.2 pbf 容器
 
@@ -114,10 +118,14 @@ Layer   { f1:z, f2:x, f3:y, f4:type, f5:d(bytes) }
 
 ### 2.3 SameStyle 分组与几何编码（跨层统一）
 
-每个 SameStyle 组：`f1=mainKey`（分类主码，wire 缺失即未知，记 null）、
-`f2=subKey`（子分类码，wire 缺失即未知，**禁止默认 1**）、
-`f3=resolution`（瓦片内网格精度；wire 缺失回退 12 并打 `_resAssumed` 标记，不静默）。
-item 三种包装：单 feature（region）、`*Multi` 包装（带 minZoom/maxZoom/drawOrder/rank，缺失即无，不补 0/2/15/18/30）。
+每个 SameStyle 组：`f1=mainKey`、`f2=subKey`、`f3=resolution`（wire 缺失回退 12 并打 `_resAssumed` 标记）。
+解码层严格保留 wire 真实值不伪造；随后**语义补全层 `resolveKeys(layerName, mainKey, subKey)`** 依据官方样式审计（详证见 `amap_style_analysis.md §11`）补齐编码端按 proto 默认值省略的键，并在属性中同时保留审计痕迹：
+
+- `subKey` 缺省 → **`1`**（样式表 7,811 条无 `subKey=0`）；
+- `mainKey` 缺省 → 该层默认组（`poi=12024` / `region=30001` / `building=55001`；`road` 少数组无法归组则保留 `null`）；
+- 凡发生补全均写入 `keySrc`（`wire`/`default`/`absent`）以及 `mainKeyWire` / `subKeyWire` 保留 wire 原值；`key_pair` 为联合查表键（如 `10001|24`、`20001|1`、`30001|2`）。
+
+item 三种包装：单 feature（region）、`*Multi` 包装（带 `minZoom`/`maxZoom`/`drawOrder`/`rank`，缺失填 `null` 保持属性列稳定）。
 
 > 反例存档（2026-10 修）：旧版 `defaults:{subKey:1,resolution:12,uid:1,…}` 把缺失全填成一样的值，
 > 导致无 f2 的组全撞 `subKey=1`、无 f3 的组坐标可能错位、`uid` 全瓦 `1` 撞号。
@@ -178,27 +186,30 @@ inner   = (ix+sw)·2^(33-res-z)，再 c2d(c)=c·180/2^31
 - 重叠审计（含十字交叉边检测）：同高/同组严格重叠标 `_topo_review=1`，异高 3D 叠置（裙楼+塔楼）/跨组叠置标 `_topo_overlap=1`；
 - 人民广场 z14 实盘校验（`shapely 2.2.0` / GEOS）：`building` `947 → 914`（`seam_union=31` = 29 处双半 + 2 处三片角点，恰好闭合 33 处跨 z15 切缝，全部 `Polygon`，回退 0）；`region_water` `12 → 8`（`lod_dedup=4`，重叠对 `4 (6,714.5 m²) → 0`）；含 `--clip --bygeom` 在内全部图层 `invalid=0 / unclosed=0 / winding_err=0`、`CRS84` 合规。
 
-## 4. 逐图层属性详解（数据字典）
+## 4. 逐图层精简属性表与统一渲染分类 `render_cls`
 
-以下样本量：人民广场 z14 多瓦聚合。输出 GeoJSON 的 properties 字段名与下表一致。
+> **打开即用**：所有图层默认输出**排好序的 5–9 列精简扁平字段**，且**前两列永远固定为**：
+> - **`render_cls`**：中文矢量瓦片渲染分类（与高德实际渲染符号/颜色/线型一一对应，**直接拿它做 QGIS / ArcGIS 唯一值分类渲染**，不含“通用 POI 兜底组/未分类”等无效桶）；
+> - **`style_code`**：精确官方样式码 `mainKey|subKey`（如 `10001|24`、`20001|1`、`30002|11`、`55001|11`）。
+>
+> 如需排查 `tile` / `layer_tile` / `resolution` / `keySrc` / `mainKeyWire` / `subKeyWire` / `name_zh` / `name_loc` / `name_multi` / `name_lang` / `name_f4` / 完整样式参数及拓扑标记与未知 `fN`，运行脚本时追加 **`--raw-attrs`** 即可。
 
-### 4.1 poi（type=0）
+### 4.0 各层默认导出列速查（`--raw-attrs` 关闭，默认）
 
-**全字段**（GeoJSON properties，除几何流外全量输出）：
-`subKey`（wire 有则收，无则该键缺席，**不再默认 1**）、`mainKey`（缺省为 null）、`rti`（= 高德 POI ID）、
-`uid`（仅 wire 真值，无则该键缺席，**不再全瓦填 1**）、
-`name`（首选名，nameZh→nameLoc 回退）、`nameLoc`（本地语言名对象 `{name,lang,f4}`，f4 为隐藏字段，疑字号参数）、
-`nameEng`/`nameMulti`/`nameZh`（多语言名，出现时是 `{name,lang}` 对象）、
-`minZoom/maxZoom`（Multi 包装级，wire 有则收，无不补 18/30）、`rank`、`drawOrder`、`resolution`（wire 有则收，无则回退 12 并打 `_resAssumed`）。
-未知字段会以 `fN` 原样出现。
+| 图层 | 默认导出列（按顺序，空值省略） | `render_cls` 归类规则 |
+|---|---|---|
+| **poi** | `render_cls`, `style_code`, `name`, `sub_cls`, `icon`, `color`, `font_size`, `rti`, `name_en` | 优先按官方雪碧图 `icon` 查 `iconClass`（82 类，如 `i_1_1`=`学校/教育`、`i_1_37`=`咖啡/饮品`、`i_64_4`=`公交站点`）；无图标注记再查 `poiKey`（如 `12024\|1249`=`楼栋号/门牌`、`12024\|1421`=`公司/企业`）与文字主色，罕见未标项落为 `图标:i_x_y` / `注记:mk\|sk` |
+| **road** | `render_cls`, `style_code`, `name`, `sub_cls`, `shield`, `color`, `stroke`, `line_w`, `name_en` | 按 `mainKey` 映射道路等级（高速路/国道/主干道/省道/次干道/支路/巷道/小区内部路/园区内部路/在建道路…）；`sub_cls` 为常规路面/立交/隧道/在建工程 |
+| **region**（面） | `render_cls`, `style_code`, `region_grp`, `name`, `color`, `draw_order` | 按官方填色与 `(mainKey\|subKey)` 区分：水面、绿地、休闲/体育绿地、机场、港口码头、广场/顶层设施、专题/场站功能面、商业/综合体地块、科教/公共机构地块、医疗/卫生地块、文体/特色暖色地块、场馆/半透明底板、常规街区地块 |
+| **region_line** | `render_cls`, `style_code`, `name`, `label_only`, `color`, `line_w`, `font_color` | 宽河注记线(无实线)（`20014\|2`）、山脉注记线(无实线)（`20040`）、窄河/水系线、海岸线/水系边线、国界/省界线、铁路线、场地/设施线；**`label_only=true` 时剔除占位 `#000000`** |
+| **building** | `render_cls`, `style_code`, `height_m`, `name`, `bz`, `roof_color`, `wall_color` | 按 `subKey` 对应官方建筑样式桶：公共/科教建筑（`11`）、医疗/服务建筑（`13`/`23`）、商业/历史建筑（`18`）、综合体/商场建筑（`20`/`26`）、玻璃幕墙/特殊建筑（`21`/`22`/`24`/`25`）、常规建筑 |
+| **transit** | `render_cls`, `style_code`, `name`, `geom_role`, `line_code`, `icon`, `color`, `line_w`, `rti` | 线=`轨道交通线`、点=`地铁站`/`公交线路编号`/站点分类、面=`轨道交通场站` |
 
-- `mainKey` 只在大类上出现（全部 16379 条中仅 378 条非空）：
-  10001=公交站/高架出入口、10002=水系点（如黄浦江）、10007=地标（城隍庙、上海中心）。
-  wire级核查（外滩单瓦1183组：1169组无f1；开封4236条同样1.7%有）：缺席是服务端常态，
-  有f1的全系 `mainKey=10001`＋空名＋空rti 的散布设施点——故 mainKey 是角色叠加标记
-  （匿名交通设施点），不是父分类；POI 主分类就是 subKey（704种）＋nameLoc/rti。
-  程序不伪造缺席，分类器对缺席走显式分支（见 §2.3 反例存档）。
-- `subKey` 是真正的分类码，实测 704 种，Top 分布（次数/样例）：
+### 4.1 poi（type=0）补充说明
+
+- `mainKey`：`10001`=公共交通、`10002`=水系名称、`10005`=轨道交通/公交站点、`10007`=地标/景点、`10031`=广场、`12024`=通用 POI 组（须与 `subKey` 或 `icon` 联合解释，默认 `render_cls` 已自动按 `iconClass` 解码，无需手工查码）。
+- `sub_cls` 仅在 `poiKey` 细分名与 `render_cls` 不同时写入（避免重复列）；`name_en` 仅在英文名与 `name` 不同时写入。
+- 人民广场样本 Top `subKey`（供对照 `style_code`）：
 
 | subKey | n | 样例 |
 |---|---|---|
@@ -228,102 +239,39 @@ inner   = (ix+sw)·2^(33-res-z)，再 c2d(c)=c·180/2^31
 | 1200 | 68 | 上海市互联网协会（协会） |
 | 1437 | 68 | 民生银行 / 汇丰银行 |
 
-其余长尾：95=日料、129=本帮菜、357=西餐、442=烟酒商店、26=旧址遗址、1=文物古迹、
-62=公寓变体、376/377/375=服饰零售、376 中英文店名混杂（house of flour）。
-命名规律：楼栋号/门/停车类必须有几何点位但无 mainKey，是"功能点"而非"场所"。
+### 4.2 road（type=1）补充说明
 
-`rti` 形态：`B0…`（普通 POI）、`BS…`（公交站）、`BT…`（轨道交通站点），
-可拼 `https://ditu.amap.com/place/<rti>` 回查官方卡片。nameLoc 语言标记 zh-Hans。
+脚本自动从 `type=2` 合并路名与盾牌（`shield`）到相同几何的 `type=1` 线。
 
-### 4.2 road（type=1）
+- `mainKey` 层级：`20001` 高速路 / `20002` 国道 / `20003` 主干道 / `20004` 省道 / `20007` 次干道 / `20008` 支路 / `20009` 巷道/内部道路 / `20010`/`20023`/`20030` 铁路 / `20011` 海岸线/水系边线 / `20012` 小区内部路 / `20013` 园区内部路 / `20014` 水系/河流线 / `20015` 轨道交通线 / `20016` 步行街/特殊路 / `20017` 桥梁/隧道/场地线 / `20018` 在建道路 / `20020` 绿道 / `20024` 景区道路 / `20038` 国界/省界线 / `20040` 山脉注记线。
+- `sub_cls`（对应 `subKey`）：1=常规路面、2=立交/出入口、3=隧道、5=支路变体、9/10/11=在建工程。
 
-**全字段**：`mainKey`（wire 有则收，极少数 null）、`subKey`（wire 有则收，无则该键缺席——
-约半数组缺，**禁止默认 1**）、`rank`（0=普通，500/1406/1701/1705/1706/2008/3010 等为
-带权道路；与 subKey 缺席与否无关，独立信号）、`shield`（盾牌字符串，如 S219）、`shieldType`、
-`name`/`nameLoc`/`nameEng`/`nameMulti`/`nameZh`（多语言名对象）、
-`uid`（仅 wire 真值，无不补 1）、`minZoom/maxZoom`（有则收，不补）、`drawOrder`、
-`resolution`（12 或 13；缺则回退 12 并打 `_resAssumed`）。
+### 4.3 region（type=2）——面子类拆分、地块用地细分与 `region_line` 黑线防坑
 
-> wire 实测（2026-10，外滩 z14＋金明 z14＋z12 三地）：约半数 road 组无 f2（subKey），
-> 少数连 f1（mainKey）也无；缺失是服务端省略（疑为 proto 默认值省略，或该组本来就没有子类），
-> 不是解析丢——schema 全字段覆盖、零未知 `fN` 已证。下游判类请用
-> `(mainKey × rank × drawOrder × name)` 组合：如 `(20007, 2008/3010)`＝大道系（东京大道/黄河大街/金明大道，
-> 均无 subKey）、`(20009, 1406, sk=3)`＝普通街（雪垠路/九章路…）、`(20008, 500/1705)`＝辅路/街。
-> “缺 = 普通路面（subKey=1）”目前只是假说（与 .proto 默认省略模式吻合，但无 bundle 实锤），
-> 故程序保持缺席诚实，不回填；若官图对照证实，再升级为显式规则。
+**region 是拓扑叠放的一组面**：底层大地块（`draw_order` 20–26），水面/绿地压在上面（61/63），顶层小面（80+）。脚本按 `region_grp` 拆分为 8 个子文件（`region_water`/`green`/`parcel`/`harbor`/`airport`/`top`/`other`/`line`），并在 `region_parcel` 内进一步按官方 `(mainKey|subKey)` 填色细分为 **`render_cls`** 用地类：
 
-- 11178/11328 有条目级 mainKey；只有 281 条有名称（命名主干道）。
-- mainKey 层级（次数）：
-
-| mainKey | n | 含义 |
+| `region_grp` / `style_code` | `render_cls` | 典型官方填色 / 实例 |
 |---|---|---|
-| 20002 | 100 | 高架/高速（minZoom 6-7） |
-| 20003 | 285 | 主干道/隧道/入口 |
-| 20007 | 1886 | 主干道 |
-| 20008 | 2310 | 次干道 |
-| 20009 | 6184 | 支路/弄堂（最大众） |
-| 20011 | 10 | 轮渡 |
-| 20012 | 340 | 服务区/类快速路变体 |
-| 20013 | 55 | 快速路支线 |
-| 20018 | 2 | 在建 |
-| 20001 | 2 | 其他 |
-| null | 150 | 无名小路/内部路（无等级） |
+| `water` (`30001\|2`, `30001\|6`) | 水面 | `#B2CEFE` 黄浦江/滴水湖/西湖 |
+| `green` (`30001\|3`, `30002\|5`) | 绿地 | `#B4EBAF` 公园/绿化（原 `builtup` 已并入） |
+| `green` / `parcel` (`30002\|19,20,21,28`) | 休闲/体育绿地 | `#79D5C0` / `#C6E4DC` |
+| `airport` (`30004\|*`) / `harbor` (`30002\|6`) | 机场 / 港口码头 | 虹桥机场 / 码头 |
+| `top` (`draw_order >= 80`) | 广场/顶层设施 | 广场/高架底板 |
+| `parcel` (`30002\|1,2,4,12,32,41`, `30001\|1,4,29,31`) | 常规街区地块 | `#EDEEF0` / `#EEEEEE` |
+| `parcel` (`30002\|11,23,30,38,48`) | 商业/综合体地块 | `#DDD3F1` 商场/写字楼综合体 |
+| `parcel` (`30002\|3,25,31,34,42,43,53`) | 科教/公共机构地块 | `#D2E8F5` 机关/学校/场馆 |
+| `parcel` (`30002\|8,29,36,45`) | 医疗/卫生地块 | `#F7EBEB` 医院 |
+| `parcel` (`30002\|7,24,35,49,54`, `30001\|30`) | 文体/特色暖色地块 | `#F4E0D7` 展馆/文体 |
+| `parcel` (`30002\|22`) | 场馆/半透明底板 | `rgba(238,238,238,0.5)` |
 
-- subKey：1=路面（主流）、2=入口/立交节点、3=隧道、5=支路变体、9/10/11=在建工程。
-- rank 分布：0 占 11047/11328；1705 为主干道高频值（152 条），其余 500/1406/1701/2008/3010/4060 零星。
-- minZoom 6~17 覆盖（高速 6 起，支路 15-16 起）——即"到哪一级才开始画"。
+**`region_line` 防黑线机制**：`20014|2`（宽河中心注记线）与 `20040|*`（山脉注记线）及无 `lineWidth`/`strokeWidth` 的样式均标记 `render_cls="宽河注记线(无实线)"` / `"山脉注记线(无实线)"` 与 `label_only=true`，**严禁写入占位 `#000000` 到 `color`/`line_w`**，仅保留 `font_color` 供沿线注记使用。传 `--drop-label-lines` 可直接剔除无名注记线。
 
-### 4.3 region（type=2）——按子类拆分，勿合成一层
+### 4.4 building（type=3）与 transit（type=4）补充说明
 
-**region 不是平面一层，而是拓扑叠放的一组面**：底层是大地块（drawOrder 20–26），
-湖泊/绿地/建筑底板压在上面（drawOrder 61/63），顶层还有一批小面（drawOrder 80+，
-停车场/广场/高架/机场）。内外要素互相重叠，所以最终程序按 `region_class` 拆成子图层输出，
-每层仍带原始 `mainKey/subKey/drawOrder`，下游可自行重组回叠放关系。
+- `building`：`height_m` 为米（多为 4m 档位），`bz` 为高德建筑 ID（少数携带）；`roof_color` / `wall_color` 取自官方编译表；**`render_cls`** 按 `subKey` 区分公共/科教、医疗/服务、商业/历史、综合体/商场、玻璃幕墙/特殊与常规建筑。
+- `transit`：`geom_role` 为 `"line"` / `"point"` / `"polygon"`；`line_code` 在 `mainKey=20015` 且 `drawOrder>=10000` 时取 `drawOrder-10000`（如 10 号线=`10`），否则取 `subKey`；点位自动区分 `地铁站`（`10005|54`）与 `公交线路编号`（`10005|41`）。
 
-实证归类依据（多案例交叉验证，非官版码表，高置信项已注明实测地标）：
-
-| region_class | 判定 | 含义 | 实证 |
-|---|---|---|---|
-| `region_water` | mk=null, sk=2, draw=63 | **水面**（江/湖/池塘） | 黄浦江 0.73/0.77km²、滴水湖 1.97km²×2（正盖"滴水湖"POI）、西湖 1.61km² |
-| `region_green` | mk=30002, sk=5, draw=20/21 | **绿地/公园大面** | 世纪公园 0.70/0.75km²、延中绿地 |
-| `region_parcel` | mk=30002（其余 sk） | 街区用地地块（含产业区/商业/居住/港口 sk=6） | 临港产业区 2.4km²、郑州东站街区 |
-| `region_builtup` | mk=null, sk=3, draw=61 | 建筑底板碎面（最常见，中位 ~1000m²） | 8 城 1095 个，落在办公楼/门 POI 上 |
-| `region_top` | drawOrder≥80 | 顶层小面（停车场/广场/高架） | 虹桥机场 mk=30004（airport 实例）|
-| `region_line` | 线组 mk=20017/20010/20014/20011, res 13/15 | 水系/边界线（含河流） | 世纪公园水系线、金鸡湖岸线 |
-| `region_other` | 兜底 | 未归类 | — |
-
-注意：
-- region 数据实际只在 **type=1 变体**有内容（type=2 的 region 是空壳），两个变体都请求才拿得到。
-- subKey 还观测到 7/8/9/10/11/19/20/21/42 等细分码（街区/商业/机场/顶层），
-  语义未全部定案，一律先归入 `parcel`/`top`，原码保留在属性里。
-- `region_line` 此前被丢弃（容器只读了 polygons 组），新版已修复。
-- properties 里 `region_class` 即子类名；`subKey` 原始码可继续做细分研究。
-
-### 4.4 building（type=3）
-
-**全字段**：`mainKey`（全 null）、`subKey`、`height_m`（=`mainBuildingHeight`，米，原始字段名同时保留）、
-`bz`（高德建筑 ID，少数有）、`rank`、`minZoom/maxZoom`、`drawOrder`、`uid`、`resolution`(=18)、
-`name`/`nameLoc`/`nameEng`/`nameMulti`/`nameZh`（多语言名，building 层实测全空）。
-
-- 全部 5623 条实测都有高度（人民广场样本），取值是 4 的倍数（4~314m），
-  拟合楼高≈层数×4m 的档位化。历史篇 39/122 有值是早期瓦片覆盖差异，不是编码缺失。
-- subKey 分布：6=1935、7=1580、9=1159、18=305、11=217、2=164、10=97、12=78、13=55、8=24、4=5、26=4。
-  语义未完全定案：高层建筑多见 sk=6/7，sk=2 在旧篇确认过"超高层"样本；
-  目前只作分桶键，不作解释键。
-- `bz`：174/5623 有条目，形态同 rti（B…），高德建筑详情页可用。
-- 名称：building 层**整体无名**（0/5623）；名称只能回 POI 层/mainKey=10007 地标捡。
-
-### 4.5 transit（type=4）
-
-三组 SameStyle：lines（地铁/公交线）、points（站点/编号点）、polygons（场站面）。
-
-- 线（LineFeatureMulti）：`mainKey=20015`（轨道线大类），`subKey` 是内部线路号：
-  3=1号线、4=8号线、9=2号线、29=10号线、180=14号线……`drawOrder=10000+线路号`
-  （如 10 号线=10010），名称 `10号线` 直接可读。52 条线（含少量重复段）。
-- 点：`mainKey=10005`；`subKey=54`=地铁站（人民广场 4 点、大世界、豫园…带站名＋rti=BT…）；
-  `subKey=41`=公交线路编号点（name=纯数字线路号，如"5""1"，rti=BT1003xxxx）。
-- 面（polygon）：`mainKey=30003`（场站面），subKey 8/19/20/26 等，停车场/枢纽底板。
-- 点层带 `rank`、`drawOrder`；站名/线路名都在 nameLoc（zh-Hans），无 nameEng。
+> 提示：在 `WebGIS-Dev` 前端导入模块中，为了极速解析与避免干扰 3D 建筑高度专题着色，每个图层进一步精简为**仅保留 1 个核心属性**（`building` → `height_m`，其余图层 → `render_cls`）。
 
 ## 5. zoom 差异与 resolution
 
@@ -332,7 +280,7 @@ inner   = (ix+sw)·2^(33-res-z)，再 c2d(c)=c·180/2^31
   - `z=6`/`z=8`：`road` 高速/国道/主干、`region` 铁路、`poi` 地标。
   - `z=10`/`z=12`：`transit`、`road`（`type=2` 变体实测**包含 `poi` 与带路名 `road`**，修正旧文档“z12 无 poi”记载）、`region`。
   - `z=14`：独立包含全套城市要素（`type=1` 含 4× `z=15` `building`、`type=2` 含 4× `z=15` `poi` 与道路名）。
-  - `amap_vector_fetch.mjs` CLI 默认仍聚焦 `12/14` 导出脚本场景（未改动既有命令行行为）。
+  - **`amap_vector_fetch.mjs` CLI 现已支持全部 6 个供数级别（`3 / 6 / 8 / 10 / 12 / 14`，默认 `14`）**。
 - 同一瓦片内各层 resolution 不同：building=18（网格最密，z14 瓦片拆成 2×2 个 z15 子层），
   road 主体 13、poi 12、region 12（少量 13）。
 - Layer 头的 z/x/y 是 **z15 子瓦片号**；凡发现"建筑坐标整体偏移半城"，
@@ -360,7 +308,7 @@ WGS84→GCJ02→WGS84 往返非精确互逆（残留米级），自检容差 5m�
 
 ## 7. 转标准 MVT（最高目标的落地路径）
 
-> **2027-01-01 已落地**：纯 Rust 零 C 依赖服务 `amap-mvt`（`vpn.negiao.cn/src/backend/amap-mvt/`，在线演示 `https://vpn.negiao.cn/amap-mvt/`）已实现 `z=3,6,8,10,12,14` 全级别抓取、双变体合并、GCJ-02→WGS-84 重投影至标准 `EPSG:3857` MVT 2.1（8 单几何图层：`region`/`region_line`/`building`/`road`/`transit_polygon`/`transit_line`/`transit_point`/`poi`，extent `4096` / buffer `64`），并离线打包 17 张官方 `icons_*` 雪碧图（552 图标）实现 3D 拉伸建筑、高速盾牌与深色主题渲染。
+> **2027-01-01 已落地并开源**：纯 Rust 零 C 依赖服务 [`https://github.com/NEGIAO/AMap-MVT`](https://github.com/NEGIAO/AMap-MVT)（`vpn.negiao.cn/src/backend/amap-mvt/`，在线演示 `https://vpn.negiao.cn/amap-mvt/`）已实现 `z=3,6,8,10,12,14` 全级别抓取、双变体合并、GCJ-02→WGS-84 重投影至标准 `EPSG:3857` MVT 2.1（8 单几何图层：`region`/`region_line`/`building`/`road`/`transit_polygon`/`transit_line`/`transit_point`/`poi`，extent `4096` / buffer `64`），离线打包 17 张官方 `icons_*` 雪碧图（552 图标），并内置 **13 套预设主题**（官方全部 11 套 + `amap-2d` + `google`）、`label_only` 防黑河修复、ArcGIS Pro `.lyrx` 与 QGIS `.qlr`。
 
 输出 GeoJSON 仍可作离线中转，要点：
 
@@ -374,7 +322,7 @@ WGS84→GCJ02→WGS84 往返非精确互逆（残留米级），自检容差 5m�
 ## 8. 自检与复现
 
 ```bash
-node amap_vector_fetch.mjs --selftest   # 46 项，全过才发版
+node amap_vector_fetch.mjs --selftest   # 61 项，全过才发版
 ```
 
 覆盖：GCJ02↔WGS84 往返（3 组，容差 5m）、境内必偏移、博物馆 WGS84 落点 <60m、

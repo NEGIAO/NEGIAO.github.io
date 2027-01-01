@@ -224,36 +224,36 @@
 | `minZoom/maxZoom` | 要素可见区间 | 与样式的 zoom 段应一致（可用于交叉校验） |
 
 
-## 8. 已落到解析器的改动
+## 8. 已落到解析器的改动（`render_cls` 单列分类 + 精简 GIS 属性表）
 
-`amap_vector_fetch.mjs`：新增样式映射加载（同目录 `amap_style_class_map.json`，缺失则跳过），每个要素多出：
+`amap_vector_fetch.mjs` 同时加载同目录 `amap_style_compiled.json` 与 `amap_style_class_map.json`（含 **82 条实测 `iconClass` 图标→分类映射**，缺失任一均优雅降级）。默认输出**精简、去重、排好序的 GIS 属性表（5–9 列）**，前两列永远固定为 **`render_cls`**（可直接唯一值分类渲染）与 **`style_code`**（`mainKey|subKey`）：
 
-| 字段 | 含义 | 来源 |
+| 图层 | 默认输出列（按顺序，空值省略） | 关键说明 |
 |---|---|---|
-| `style_kind` | 图层类型（poi/road/region/building/guide） | `mainKey` 前缀 |
-| `style_class` | 类别中文名（高速路/国道/主干道/支路/建筑物…） | `mainKey` 映射 |
-| `style_conf` | 判定置信度（高/中/低） | 映射表 |
-| `style_color` | 该要素在该 zoom 的官方填充/线色 | `(mainKey,subKey,zoom)` |
-| `style_zoom` | 该类别的可见级区间 | 样式 `minZoom/maxZoom` |
-| `poi_class` | POI 类别（公共厕所/派出所/寺庙…） | `subKey` 映射（高频 34 类） |
-| `region_class2` | 面类（水面/绿地/建成区/其他面） | 官方填色色相 + 饱和度 |
+| POI (`poi`) | `render_cls`, `style_code`, `name`, `sub_cls`, `icon`, `color`, `font_size`, `rti`, `name_en` | 优先按 `iconClass[icon]` 归类，再回退 `poiKey` 与文字主色；彻底消除“通用 POI（兜底组）”脏桶 |
+| 道路 (`road`) | `render_cls`, `style_code`, `name`, `sub_cls`, `shield`, `color`, `stroke`, `line_w`, `name_en` | 双变体自动合并 `type=2` 路名/盾牌到 `type=1` 几何 |
+| 面 (`region`) | `render_cls`, `style_code`, `region_grp`, `name`, `color`, `draw_order` | 按官方填色与键名细分商业/综合体、科教/公共机构、医疗/卫生、文体/暖色、休闲/体育绿地、常规街区等地块 |
+| 区域线 (`region_line`) | `render_cls`, `style_code`, `name`, `label_only`, `color`, `line_w`, `font_color` | `20014\|2` / `20040\|*` 等无宽度注记线标记 `label_only=true`，**严禁写入占位 `#000000`** |
+| 建筑 (`building`) | `render_cls`, `style_code`, `height_m`, `name`, `bz`, `roof_color`, `wall_color` | 按 `subKey` 映射建筑渲染类别与官方屋顶/墙体色 |
+| 交通 (`transit`) | `render_cls`, `style_code`, `name`, `geom_role`, `line_code`, `icon`, `color`, `line_w`, `rti` | `10005\|54`=地铁站，`10005\|41`=公交线路编号，`20015`=轨道交通线 |
 
-验证（天安门 z14，全 5 层）：建筑 2611 全带 `style_class=建筑物`；道路 1628 分为 巷道 1238 / 支路 105 / 次干 74…；`region_water` 24 全部 `region_class2=水面`、`#B2CEFE`。`--selftest` 27/27 通过。
+如需逆向调试/wire 全字段（`mainKey`/`subKey`/`keySrc`/`mainKeyWire`/`resolution`/`tile`/`layer_tile`/`name_*`/`_topo_*` 等），追加 **`--raw-attrs`** 参数即可。`merge_stats.json` 同步输出逐层 `field_coverage`（各导出属性非空条数统计）。
 
-## 9. 复现与官方图标雪碧图（2027-01-01 补充）
+## 9. 复现、官方图标雪碧图与 11 套预设主题（2027-01-01 补充）
 
 - **17 张官方 `512×1024` 图标雪碧图**：`https://o4.amap.com/icon/2.0.2.45/v1/1_0_s/icons_{id}?key=<你的key>`，有效编号为 `1, 4, 7, 8, 9, 11, 23, 24, 26, 50, 51, 53, 64, 69, 71, 103, 106`（`icons_200` 为 404 XML，跳过）。
 - **网格索引为 1-based**：`cell = iconIndex - 1`，`cols = spriteWidth // gridWidth`，`col = cell % cols`，`row = cell // cols`（例如 `icons_50` 第 0 格为空白透明格）。
 - **无远端字体/SDF 请求**：演示页文字由客户端绘制；MapLibre 复现时可搭配公共 SDF `glyphs` 与 `localIdeographFontFamily`。
-- **`20014|2` 配色陷阱**：样式 JSON 中 `20014|2`（水系线/运河）的 `fillColor`/`strokeColor` 实为占位 `#000000`（而 `fontFillColor` 为 `#2E68C1`），渲染水系线时应忽略 `#000000` 并回退水体蓝色（如 `#8DB5F5`）。
-- **线上 Rust 复现服务**：`vpn.negiao.cn/src/backend/amap-mvt/`（离线编译器 `scripts/sync_amap_assets.py` 已打包 552 个官方图标为 `@1x/@2x` MapLibre sprite）。
+- **`20014|2` 与 `20040|*` 宽河/山脉注记线黑线陷阱**：在官方 `style_1_0_s_migrate.json` 中，`20014|1` 是实际窄河水系线（`lineWidth=1..6`, `#B2CEFE`），而 **`20014|2` 是宽河中心注记样条线**（`lineWidth=None`, `strokeWidth=None`, 仅用于沿线排布如“黄河”蓝字 `fontFillColor=#2E68C1`，其 `fillColor`/`strokeColor` 填了占位值 `#000000`）。`20040|1..6`（山脉注记线）同理。渲染与导出时**必须识别 `label_only`（无 `lineWidth`/`strokeWidth` 或 `20014|2`、`20040|*`），丢弃占位 `#000000` 并跳过无名注记线**，仅将有名称的要素作为文字注记路径。
+- **官方 JS API v2 全部 11 套预设主题**：均来自 `https://custyle.amap.com/web/rendering/vdata/getMergedStyleData?key=...&format=pbf&t=1_0_s_migrate&v=2.0.2.45&p=v1&styleid=<slug>&publishtime=`（`normal`/`dark`/`light`/`whitesmoke`/`fresh`/`grey`/`graffiti`/`macaron`/`blue`/`darkblue`/`wine`），且**全部共享上述 17 张图标雪碧图**（无需每主题单独打包图标）。
+- **开源 Rust 复现服务**：[`https://github.com/NEGIAO/AMap-MVT`](https://github.com/NEGIAO/AMap-MVT)（含 13 套主题、552 枚打包图标、Docker、QGIS `.qlr` / ArcGIS Pro `.lyrx` 与在线演示 `https://vpn.negiao.cn/amap-mvt/`）。
 
 ```bash
 # 取可读样式（与 pbf 同源）
 curl --compressed "https://o4.amap.com/style/2.0.2.45/v1/json/1_0_s_migrate?key=<你的key>" -o amap_style.json
 
-# 抓一块瓦片，输出会带 style_* / poi_class / region_class2
-node amap_vector_fetch.mjs --center 116.397,39.909 --delta 0.004 --zoom 14 --layers all --outdir ./out
+# 抓一块瓦片，输出含完整分类、名称与官方样式属性
+node amap_vector_fetch.mjs --center 116.397,39.909 --delta 0.004 --zoom 14 --layers all --clip --outdir ./out
 ```
 
 
